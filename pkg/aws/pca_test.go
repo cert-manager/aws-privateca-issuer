@@ -20,6 +20,8 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -171,6 +173,7 @@ type pcaTemplateTestCase struct {
 	expectedTemplateArn string
 	certificateSpec     cmapi.CertificateRequestSpec
 	templateName        string
+	needsApiPassthrough bool
 }
 
 func (m *errorACMPCAClient) DescribeCertificateAuthority(_ context.Context, input *acmpca.DescribeCertificateAuthorityInput, _ ...func(*acmpca.Options)) (*acmpca.DescribeCertificateAuthorityOutput, error) {
@@ -274,13 +277,18 @@ func TestProvisonerOperation(t *testing.T) {
 }
 
 func createPCATemplateTestCase(expectedTemplateName string, usages []cmapi.KeyUsage, isCA bool, pcaTemplateName string) pcaTemplateTestCase {
+	return createPCAPassthroughTemplateTestCase(expectedTemplateName, usages, isCA, pcaTemplateName, false)
+}
+
+func createPCAPassthroughTemplateTestCase(expectedTemplateName string, usages []cmapi.KeyUsage, isCA bool, pcaTemplateName string, needsApiPassthrough bool) pcaTemplateTestCase {
 	tc := pcaTemplateTestCase{
 		expectedTemplateArn: ":acm-pca:::template/" + expectedTemplateName,
 		certificateSpec: cmapi.CertificateRequestSpec{
 			Usages: usages,
 			IsCA:   isCA,
 		},
-		templateName: pcaTemplateName,
+		templateName:        pcaTemplateName,
+		needsApiPassthrough: needsApiPassthrough,
 	}
 
 	return tc
@@ -307,25 +315,44 @@ func TestPCATemplateArn(t *testing.T) {
 		"other":               createPCATemplateTestCase("BlankEndEntityCertificate_APICSRPassthrough/V1", []cmapi.KeyUsage{cmapi.UsageTimestamping}, false, ""),
 		"isCA default":        createPCATemplateTestCase("SubordinateCACertificate_PathLen0/V1", nil, true, ""),
 		"isCA issuer":         createPCATemplateTestCase("SubordinateCACertificate_PathLen1/V1", nil, true, "SubordinateCACertificate_PathLen1/V1"),
+
+		// needsApiPassthrough (set when the CSR carries a Name Constraints extension, see
+		// nameConstraintsApiPassthrough): base templates must be upgraded to their
+		// _APIPassthrough variant, since PCA rejects ApiPassthrough on the base template.
+		"server with api passthrough": createPCAPassthroughTemplateTestCase(
+			"EndEntityServerAuthCertificate_APIPassthrough/V1", []cmapi.KeyUsage{cmapi.UsageServerAuth}, false, "", true),
+		"client server with api passthrough": createPCAPassthroughTemplateTestCase(
+			"EndEntityCertificate_APIPassthrough/V1", []cmapi.KeyUsage{cmapi.UsageClientAuth, cmapi.UsageServerAuth}, false, "", true),
+		"isCA with api passthrough": createPCAPassthroughTemplateTestCase(
+			"SubordinateCACertificate_PathLen0_APIPassthrough/V1", nil, true, "", true),
+		// The fallback is already an _APICSRPassthrough template, so it must not be
+		// double-suffixed into "..._APICSRPassthrough_APIPassthrough/V1".
+		"other with api passthrough": createPCAPassthroughTemplateTestCase(
+			"BlankEndEntityCertificate_APICSRPassthrough/V1", []cmapi.KeyUsage{cmapi.UsageTimestamping}, false, "", true),
+		// An explicit issuer-configured template is never rewritten: the operator's
+		// choice is honored as-is, even if it can't actually carry ApiPassthrough.
+		"explicit issuer template is not upgraded even with api passthrough": createPCAPassthroughTemplateTestCase(
+			"EndEntityServerAuthCertificate/V1", nil, false, "EndEntityServerAuthCertificate/V1", true),
 	}
 
 	for name, tc := range tests {
 		certificateSpec := tc.certificateSpec
 		templateName := tc.templateName
+		needsApiPassthrough := tc.needsApiPassthrough
 		t.Run(name, func(t *testing.T) {
-			response := buildTemplateArn(testArn, certificateSpec, templateName)
+			response := buildTemplateArn(testArn, certificateSpec, templateName, needsApiPassthrough)
 			assert.True(t, strings.HasSuffix(response, tc.expectedTemplateArn), "returns expected template")
 			assert.True(t, strings.HasPrefix(response, "arn:aws:"), "returns expected ARN prefix")
 		})
 
 		t.Run(name, func(t *testing.T) {
-			response := buildTemplateArn(govArn, certificateSpec, templateName)
+			response := buildTemplateArn(govArn, certificateSpec, templateName, needsApiPassthrough)
 			assert.True(t, strings.HasSuffix(response, tc.expectedTemplateArn), "us-gov returns expected template")
 			assert.True(t, strings.HasPrefix(response, "arn:aws-us-gov:"), "us-gov returns expected ARN prefix")
 		})
 
 		t.Run(name, func(t *testing.T) {
-			response := buildTemplateArn(fakeArn, certificateSpec, templateName)
+			response := buildTemplateArn(fakeArn, certificateSpec, templateName, needsApiPassthrough)
 			assert.True(t, strings.HasSuffix(response, tc.expectedTemplateArn), "fake arn returns expected template")
 			assert.True(t, strings.HasPrefix(response, "arn:fake:"), "fake arn returns expected ARN prefix")
 		})
@@ -930,6 +957,88 @@ func TestPCASign(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPCASignNameConstraints(t *testing.T) {
+	// RFC 5280 4.2.1.10 NameConstraints ::= SEQUENCE { permittedSubtrees [0] ... }
+	// containing one GeneralSubtree for dNSName "example.com". The exact contents don't
+	// matter here: PCA treats this as an opaque CustomExtension value, Sign should carry
+	// it through unexamined.
+	derNameConstraints, err := asn1.Marshal(struct {
+		Permitted []struct {
+			Base []byte `asn1:"tag:2"` // GeneralName.dNSName (context tag 2), IA5String
+		} `asn1:"optional,tag:0"`
+	}{
+		Permitted: []struct {
+			Base []byte `asn1:"tag:2"`
+		}{{Base: []byte("example.com")}},
+	})
+	require.NoError(t, err)
+
+	withNameConstraints := template
+	withNameConstraints.ExtraExtensions = []pkix.Extension{
+		{Id: oidNameConstraints, Critical: true, Value: derNameConstraints},
+	}
+
+	t.Run("csr with name constraints sets ApiPassthrough and upgrades the template", func(t *testing.T) {
+		mockClient := &workingACMPCAClient{}
+		provisioner := PCAProvisioner{arn: caArn, pcaClient: mockClient}
+
+		key, genErr := rsa.GenerateKey(rand.Reader, 2048)
+		require.NoError(t, genErr)
+		csrBytes, genErr := x509.CreateCertificateRequest(rand.Reader, &withNameConstraints, key)
+		require.NoError(t, genErr)
+
+		cr := &cmapi.CertificateRequest{
+			Spec: cmapi.CertificateRequestSpec{
+				Usages: []cmapi.KeyUsage{cmapi.UsageServerAuth},
+				Request: pem.EncodeToMemory(&pem.Block{
+					Bytes: csrBytes,
+					Type:  "CERTIFICATE REQUEST",
+				}),
+			},
+		}
+
+		require.NoError(t, provisioner.Sign(context.TODO(), cr, "", logr.Discard()))
+
+		require.NotNil(t, mockClient.issueCertInput.ApiPassthrough)
+		require.NotNil(t, mockClient.issueCertInput.ApiPassthrough.Extensions)
+		require.Len(t, mockClient.issueCertInput.ApiPassthrough.Extensions.CustomExtensions, 1)
+
+		ext := mockClient.issueCertInput.ApiPassthrough.Extensions.CustomExtensions[0]
+		assert.Equal(t, oidNameConstraints.String(), *ext.ObjectIdentifier)
+		assert.Equal(t, base64.StdEncoding.EncodeToString(derNameConstraints), *ext.Value)
+		assert.True(t, *ext.Critical)
+
+		assert.True(t, strings.HasSuffix(*mockClient.issueCertInput.TemplateArn,
+			"EndEntityServerAuthCertificate_APIPassthrough/V1"))
+	})
+
+	t.Run("csr without name constraints leaves ApiPassthrough unset", func(t *testing.T) {
+		mockClient := &workingACMPCAClient{}
+		provisioner := PCAProvisioner{arn: caArn, pcaClient: mockClient}
+
+		key, genErr := rsa.GenerateKey(rand.Reader, 2048)
+		require.NoError(t, genErr)
+		csrBytes, genErr := x509.CreateCertificateRequest(rand.Reader, &template, key)
+		require.NoError(t, genErr)
+
+		cr := &cmapi.CertificateRequest{
+			Spec: cmapi.CertificateRequestSpec{
+				Usages: []cmapi.KeyUsage{cmapi.UsageServerAuth},
+				Request: pem.EncodeToMemory(&pem.Block{
+					Bytes: csrBytes,
+					Type:  "CERTIFICATE REQUEST",
+				}),
+			},
+		}
+
+		require.NoError(t, provisioner.Sign(context.TODO(), cr, "", logr.Discard()))
+
+		assert.Nil(t, mockClient.issueCertInput.ApiPassthrough)
+		assert.True(t, strings.HasSuffix(*mockClient.issueCertInput.TemplateArn,
+			"EndEntityServerAuthCertificate/V1"))
+	})
 }
 
 func TestPCASignValidity(t *testing.T) {
