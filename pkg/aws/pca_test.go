@@ -208,6 +208,18 @@ func (m *workingACMPCAClient) DescribeCertificateAuthority(_ context.Context, in
 
 func (m *workingACMPCAClient) IssueCertificate(_ context.Context, input *acmpca.IssueCertificateInput, _ ...func(*acmpca.Options)) (*acmpca.IssueCertificateOutput, error) {
 	m.issueCertInput = input
+	if input.ReturnValues == acmpcatypes.IssueCertificateReturnValueCertificate {
+		return &acmpca.IssueCertificateOutput{CertificateArn: &certArn, Certificate: &cert, CertificateChain: &chain}, nil
+	}
+	return &acmpca.IssueCertificateOutput{CertificateArn: &certArn}, nil
+}
+
+type asyncACMPCAClient struct {
+	workingACMPCAClient
+}
+
+func (m *asyncACMPCAClient) IssueCertificate(_ context.Context, input *acmpca.IssueCertificateInput, _ ...func(*acmpca.Options)) (*acmpca.IssueCertificateOutput, error) {
+	m.issueCertInput = input
 	return &acmpca.IssueCertificateOutput{CertificateArn: &certArn}, nil
 }
 
@@ -890,11 +902,20 @@ func TestPCASign(t *testing.T) {
 		provisioner     PCAProvisioner
 		expectFailure   bool
 		expectedCertArn string
+		expectedChain   string
+		expectedCert    string
 	}
 
 	tests := map[string]testCase{
 		"success": {
 			provisioner:     PCAProvisioner{arn: caArn, pcaClient: &workingACMPCAClient{}},
+			expectFailure:   false,
+			expectedCertArn: "arn",
+			expectedChain:   root + "\n",
+			expectedCert:    cert + "\n" + intermediate + "\n",
+		},
+		"success-certificate-not-returned": {
+			provisioner:     PCAProvisioner{arn: caArn, pcaClient: &asyncACMPCAClient{}},
 			expectFailure:   false,
 			expectedCertArn: "arn",
 		},
@@ -918,25 +939,48 @@ func TestPCASign(t *testing.T) {
 				},
 			}
 
-			err := tc.provisioner.Sign(context.TODO(), cr, "", logr.Discard())
+			leaf, ca, err := tc.provisioner.Sign(context.TODO(), cr, "", time.Now(), logr.Discard())
 
-			if tc.expectFailure && err == nil {
-				fmt.Print(err.Error())
-				assert.Fail(t, "Expected an error but received none")
+			if tc.expectFailure {
+				assert.Error(t, err)
+				return
 			}
+			require.NoError(t, err)
 
-			if tc.expectedCertArn != "" {
-				assert.Equal(t, cr.ObjectMeta.GetAnnotations()["aws-privateca-issuer/certificate-arn"], tc.expectedCertArn)
+			assert.Equal(t, tc.expectedCertArn, cr.ObjectMeta.GetAnnotations()["aws-privateca-issuer/certificate-arn"])
+
+			if tc.expectedCert == "" {
+				assert.Nil(t, leaf)
+				assert.Nil(t, ca)
+				return
 			}
+			assert.Equal(t, []byte(tc.expectedCert), leaf)
+			assert.Equal(t, []byte(tc.expectedChain), ca)
 		})
 	}
+}
+
+func TestPCASignRequestsCertificateInResponse(t *testing.T) {
+	client := &workingACMPCAClient{}
+	provisioner := PCAProvisioner{arn: caArn, pcaClient: client}
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	csrBytes, _ := x509.CreateCertificateRequest(rand.Reader, &template, key)
+	cr := &cmapi.CertificateRequest{
+		Spec: cmapi.CertificateRequestSpec{
+			Request: pem.EncodeToMemory(&pem.Block{Bytes: csrBytes, Type: "CERTIFICATE REQUEST"}),
+		},
+	}
+
+	_, _, err := provisioner.Sign(context.TODO(), cr, "", time.Now(), logr.Discard())
+	require.NoError(t, err)
+	require.NotNil(t, client.issueCertInput)
+	assert.Equal(t, acmpcatypes.IssueCertificateReturnValueCertificate, client.issueCertInput.ReturnValues)
 }
 
 func TestPCASignValidity(t *testing.T) {
 	now := time.Now().Add(-24 * time.Hour)
 	client := &workingACMPCAClient{}
 	provisioner := PCAProvisioner{arn: caArn, pcaClient: client}
-	provisioner.clock = func() time.Time { return now }
 	type testCase struct {
 		duration        *metav1.Duration
 		notBeforeOffset *metav1.Duration
@@ -1021,7 +1065,7 @@ func TestPCASignValidity(t *testing.T) {
 				},
 			}
 
-			_ = provisioner.Sign(context.TODO(), cr, "", logr.Discard())
+			_, _, _ = provisioner.Sign(context.TODO(), cr, "", now, logr.Discard())
 			got := client.issueCertInput
 			if got == nil {
 				assert.Fail(t, "Expected certificate input, got none")
