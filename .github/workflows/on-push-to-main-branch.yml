@@ -53,7 +53,7 @@ jobs:
         fetch-depth: 0
     - name: Dry run release to determine the next version
       id: semantic
-      uses: aws-pca-k8s-plugin-ops-admin/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6.0.0
+      uses: aws-pca-k8s-plugin-ops-admin/semantic-release-action@ad51787758d9654d5a75150a89a6fa9b3ccef95e # v8.1.4
       with:
         semantic_version: 25.0.9
         dry_run: true
@@ -85,7 +85,7 @@ jobs:
         fetch-depth: 0
     - name: Tag and create GitHub release
       id: semantic
-      uses: aws-pca-k8s-plugin-ops-admin/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6.0.0
+      uses: aws-pca-k8s-plugin-ops-admin/semantic-release-action@ad51787758d9654d5a75150a89a6fa9b3ccef95e # v8.1.4
       with:
         semantic_version: 25.0.9
       env:
