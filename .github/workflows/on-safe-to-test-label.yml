@@ -170,16 +170,15 @@ jobs:
         run: |
           curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/${{ env.KUBECTL_ARCHITECTURE }}/kubectl"
           sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
-      - name: Install Jq
+      - name: Install jq and yq
         run: |
-          sudo yum install jq -y
+          sudo yum install jq yq -y
       - name: Install Helm
+        env:
+          # renovate: datasource=github-releases depName=helm/helm
+          HELM_VERSION: v3.22.2
         run: |
-          curl -sSL https://raw.githubusercontent.com/helm/helm/master/scripts/get-helm-3 | bash
-      - name: Install yq
-        run: |
-          sudo curl -fsSL -o /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_${{ env.GO_ARCHITECTURE }}
-          sudo chmod +x /usr/local/bin/yq
+          curl -fsSL "https://raw.githubusercontent.com/helm/helm/${HELM_VERSION}/scripts/get-helm-3" | DESIRED_VERSION="${HELM_VERSION}" bash
       - name: Setup test environment
         run: |
           export PLUGIN_USER_NAME_OVERRIDE=K8sPluginUser-$E2E_STAGE-us-east-1
