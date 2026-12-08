@@ -14,3 +14,4 @@ resources:
 # approver to approve all awspca.cert-manager.io CertificateRequests by default.
 - cert_manager_controller_approver_clusterrole.yaml
 - cert_manager_controller_approver_clusterrolebinding.yaml
+- service_account.yaml
