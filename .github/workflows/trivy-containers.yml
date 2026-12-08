@@ -64,7 +64,7 @@ jobs:
 
       - name: Send scan results to Slack
         if: steps.summary.outputs.total != '0'
-        uses: slackapi/slack-github-action@v3.0.5
+        uses: slackapi/slack-github-action@0d95c9a7becc1e6e297d76df9bc735c44f4cbcbc # v3.0.5
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
           webhook-type: incoming-webhook

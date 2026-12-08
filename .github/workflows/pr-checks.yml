@@ -24,6 +24,17 @@ jobs:
         with:
           configFile: commitlint.config.mjs
 
+  check-pinning:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check actions and base images are pinned
+        run: hack/check-pinning.sh
+
   release-preview:
     runs-on: ubuntu-latest
     timeout-minutes: 15

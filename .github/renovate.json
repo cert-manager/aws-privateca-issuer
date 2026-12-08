@@ -3,7 +3,9 @@
     ":automergeDisabled",
     "config:base",
     ":gitSignOff",
-    ":semanticCommits"
+    ":semanticCommits",
+    "helpers:pinGitHubActionDigestsToSemver",
+    "docker:pinDigests"
   ],
   "dependencyDashboard": false,
   "ignorePaths" : [
@@ -21,6 +23,20 @@
       ],
       "groupName": "all non-major dependencies",
       "groupSlug": "all-minor-patch"
+    },
+    {
+      "description": "Workflow actions run in the release job that holds prod publish credentials: separate PR, 7 day cooldown.",
+      "matchManagers": ["github-actions"],
+      "groupName": "github-actions",
+      "groupSlug": "github-actions",
+      "minimumReleaseAge": "7 days"
+    },
+    {
+      "description": "Base image digests: separate PR, 7 day cooldown.",
+      "matchManagers": ["dockerfile"],
+      "groupName": "dockerfile base images",
+      "groupSlug": "dockerfile",
+      "minimumReleaseAge": "7 days"
     },
     {
       "matchManagers": [

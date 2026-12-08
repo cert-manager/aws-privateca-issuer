@@ -1,5 +1,5 @@
 # Build the manager binary
-FROM --platform=${BUILDPLATFORM} golang:1.27.3 as builder
+FROM --platform=${BUILDPLATFORM} golang:1.27.3@sha256:e519d3b0a5b285e5aa53ab9eef02bc6bbb9cb04608389b743a136a9ce75f0d1e as builder
 WORKDIR /workspace
 
 ARG TARGETARCH
@@ -45,7 +45,7 @@ RUN --mount=type=cache,target=${go_cache} --mount=type=cache,target=${go_mod_cac
 
 # Use distroless as minimal base image to package the manager binary
 # Refer to https://github.com/GoogleContainerTools/distroless for more details
-FROM --platform=${TARGETPLATFORM:-linux/amd64} gcr.io/distroless/static:nonroot
+FROM --platform=${TARGETPLATFORM:-linux/amd64} gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 LABEL org.opencontainers.image.authors="Jochen Ullrich <kontakt@ju-hh.de>"
 LABEL org.opencontainers.image.source=https://github.com/cert-manager/aws-privateca-issuer
 WORKDIR /
