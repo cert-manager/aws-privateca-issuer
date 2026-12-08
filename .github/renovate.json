@@ -49,6 +49,11 @@
       ],
       "semanticCommitType": "fix",
       "semanticCommitScope": "deps"
+    },
+    {
+      "matchPackageNames": ["helm/helm"],
+      "allowedVersions": "<4",
+      "minimumReleaseAge": "7 days"
     }
   ],
   "prConcurrentLimit": 3,
@@ -73,6 +78,10 @@
       "depTypeTemplate": "stage",
       "datasourceTemplate": "docker",
       "versioningTemplate": "semver-coerced"
+    },
+    {
+      "fileMatch": ["^.github/workflows/on-safe-to-test-label.yml$"],
+      "matchStrings": ["# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n\\s+HELM_VERSION: (?<currentValue>\\S+)"]
     }
   ],
   "vulnerabilityAlerts": {
