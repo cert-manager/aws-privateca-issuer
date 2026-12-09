@@ -9,7 +9,7 @@ image:
   # Image pull policy
   pullPolicy: IfNotPresent
   # Image tag
-  tag: ""
+  tag: "@sha256:ceffa07545b453d203a5021e02625fd7028eb652041c845dc6470cb44e7f3721"
 
 # Disable waiting for CertificateRequests to be Approved before signing
 disableApprovedCheck: false
