@@ -126,12 +126,27 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Point chart at published image
         run: hack/set-chart-image-repository.sh charts/aws-pca-issuer/values.yaml "$PUBLIC_REPOSITORY"
+      - name: Install Helm
+        env:
+          # renovate: datasource=github-releases depName=helm/helm
+          HELM_VERSION: v3.22.2
+        # bash, not the default shell, so pipefail stops on a failed download instead of using the runner's preinstalled Helm
+        shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/helm/helm/${HELM_VERSION}/scripts/get-helm-3" | DESIRED_VERSION="${HELM_VERSION}" bash
       - name: Publish Helm chart
-        uses: aws-pca-k8s-plugin-ops-admin/helm-gh-pages@12f5926e622ccae035cf5a3bb8d67ae6db7dc4b7
-        with:
-          token: ${{ secrets.CR_PAT }}
-          branch: ${{ inputs.chart_branch || 'gh-pages' }}
-          charts_url: ${{ inputs.charts_url || 'https://cert-manager.github.io/aws-privateca-issuer' }}
-          linting: "off"
-          app_version: ${{ env.VERSION }}
-          chart_version: ${{ env.VERSION }}
+        env:
+          CR_PAT: ${{ secrets.CR_PAT }}
+          CHART_BRANCH: ${{ inputs.chart_branch || 'gh-pages' }}
+          CHARTS_URL: ${{ inputs.charts_url || 'https://cert-manager.github.io/aws-privateca-issuer' }}
+        run: |
+          helm package charts/aws-pca-issuer --destination "$RUNNER_TEMP/charts" --app-version "$VERSION" --version "$VERSION"
+          git clone --branch "$CHART_BRANCH" --single-branch "https://x-access-token:${CR_PAT}@github.com/${GITHUB_REPOSITORY}" "$RUNNER_TEMP/pages"
+          cd "$RUNNER_TEMP/pages"
+          helm repo index "$RUNNER_TEMP/charts" --url "$CHARTS_URL" --merge index.yaml
+          mv -f "$RUNNER_TEMP"/charts/*.tgz "$RUNNER_TEMP/charts/index.yaml" .
+          git config user.name "$GITHUB_ACTOR"
+          git config user.email "${GITHUB_ACTOR}@users.noreply.github.com"
+          git add .
+          git commit -m "Publish aws-privateca-issuer-${VERSION}.tgz"
+          git push origin "$CHART_BRANCH"
