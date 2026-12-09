@@ -918,7 +918,7 @@ func TestPCASign(t *testing.T) {
 				},
 			}
 
-			err := tc.provisioner.Sign(context.TODO(), cr, "", logr.Discard())
+			certArn, err := tc.provisioner.Sign(context.TODO(), cr, "", logr.Discard())
 
 			if tc.expectFailure && err == nil {
 				fmt.Print(err.Error())
@@ -926,7 +926,9 @@ func TestPCASign(t *testing.T) {
 			}
 
 			if tc.expectedCertArn != "" {
-				assert.Equal(t, cr.ObjectMeta.GetAnnotations()["aws-privateca-issuer/certificate-arn"], tc.expectedCertArn)
+				assert.Equal(t, tc.expectedCertArn, certArn)
+				assert.NotContains(t, cr.ObjectMeta.GetAnnotations(), "aws-privateca-issuer/certificate-arn",
+					"the issued certificate ARN must not be stored in tenant-writable metadata")
 			}
 		})
 	}
@@ -1021,7 +1023,7 @@ func TestPCASignValidity(t *testing.T) {
 				},
 			}
 
-			_ = provisioner.Sign(context.TODO(), cr, "", logr.Discard())
+			_, _ = provisioner.Sign(context.TODO(), cr, "", logr.Discard())
 			got := client.issueCertInput
 			if got == nil {
 				assert.Fail(t, "Expected certificate input, got none")

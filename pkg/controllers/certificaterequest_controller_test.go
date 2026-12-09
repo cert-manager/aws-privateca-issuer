@@ -54,15 +54,25 @@ type fakeProvisioner struct {
 	getErr          error
 	signErr         error
 	pcaTemplateName string
+	signCalls       int
+	getArns         []string
+	onSign          func()
 }
 
-func (p *fakeProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest, pcaTemplateName string, log logr.Logger) error {
+func (p *fakeProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest, pcaTemplateName string, log logr.Logger) (string, error) {
 	p.pcaTemplateName = pcaTemplateName
-	metav1.SetMetaDataAnnotation(&cr.ObjectMeta, "aws-privateca-issuer/certificate-arn", "arn")
-	return p.signErr
+	p.signCalls++
+	if p.onSign != nil {
+		p.onSign()
+	}
+	if p.signErr != nil {
+		return "", p.signErr
+	}
+	return "arn", nil
 }
 
 func (p *fakeProvisioner) Get(ctx context.Context, cr *cmapi.CertificateRequest, certArn string, log logr.Logger) ([]byte, []byte, error) {
+	p.getArns = append(p.getArns, certArn)
 	return p.cert, p.caCert, p.getErr
 }
 
@@ -836,26 +846,21 @@ func assertCertificateRequestHasReadyCondition(t *testing.T, status cmmeta.Condi
 	assert.Equal(t, reason, condition.Reason, "unexpected condition reason")
 }
 
-func TestCertificateRequestReconcile_UpdateConflict(t *testing.T) {
-	scheme := runtime.NewScheme()
-	require.NoError(t, issuerapi.AddToScheme(scheme))
-	require.NoError(t, cmapi.AddToScheme(scheme))
-	require.NoError(t, v1.AddToScheme(scheme))
-
-	objects := []client.Object{
-		cmgen.CertificateRequest(
-			"cr1",
-			cmgen.SetCertificateRequestNamespace("ns1"),
-			cmgen.SetCertificateRequestIssuer(cmmeta.IssuerReference{
-				Name:  "issuer1",
-				Group: issuerapi.GroupVersion.Group,
-				Kind:  "AWSPCAIssuer",
-			}),
-			cmgen.SetCertificateRequestStatusCondition(cmapi.CertificateRequestCondition{
-				Type:   cmapi.CertificateRequestConditionReady,
-				Status: cmmeta.ConditionUnknown,
-			}),
-		),
+func newArnRecordTestObjects(crOpts ...cmgen.CertificateRequestModifier) []client.Object {
+	opts := append([]cmgen.CertificateRequestModifier{
+		cmgen.SetCertificateRequestNamespace("ns1"),
+		cmgen.SetCertificateRequestIssuer(cmmeta.IssuerReference{
+			Name:  "issuer1",
+			Group: issuerapi.GroupVersion.Group,
+			Kind:  "AWSPCAIssuer",
+		}),
+		cmgen.SetCertificateRequestStatusCondition(cmapi.CertificateRequestCondition{
+			Type:   cmapi.CertificateRequestConditionReady,
+			Status: cmmeta.ConditionUnknown,
+		}),
+	}, crOpts...)
+	return []client.Object{
+		cmgen.CertificateRequest("cr1", opts...),
 		&issuerapi.AWSPCAIssuer{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "issuer1",
@@ -872,32 +877,172 @@ func TestCertificateRequestReconcile_UpdateConflict(t *testing.T) {
 			},
 		},
 	}
+}
+
+func newArnRecordTestController(t *testing.T, fakeClient client.Client, scheme *runtime.Scheme, p *fakeProvisioner) CertificateRequestReconciler {
+	GetProvisioner = generateMockGetProvisioner(p, nil)
+	t.Cleanup(awspca.ClearProvisioners)
+	return CertificateRequestReconciler{
+		Client:   fakeClient,
+		Log:      logrtesting.NewTestLogger(t),
+		Scheme:   scheme,
+		Recorder: record.NewFakeRecorder(10),
+		Clock:    clocktesting.NewFakeClock(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)),
+	}
+}
+
+func newArnRecordTestScheme(t *testing.T) *runtime.Scheme {
+	scheme := runtime.NewScheme()
+	require.NoError(t, issuerapi.AddToScheme(scheme))
+	require.NoError(t, cmapi.AddToScheme(scheme))
+	require.NoError(t, v1.AddToScheme(scheme))
+	return scheme
+}
+
+func TestCertificateRequestReconcile_ConcurrentMetadataEditDoesNotCauseResign(t *testing.T) {
+	scheme := newArnRecordTestScheme(t)
+	objects := newArnRecordTestObjects()
+	nn := types.NamespacedName{Namespace: "ns1", Name: "cr1"}
+	ctx := context.TODO()
 
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(objects...).
 		WithStatusSubresource(objects...).
 		WithInterceptorFuncs(interceptor.Funcs{
-			Update: func(ctx context.Context, client client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-				return apierrors.NewConflict(cmapi.Resource("certificaterequests"), "cr1", errors.New("conflict"))
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*cmapi.CertificateRequest); ok {
+					t.Errorf("CertificateRequest metadata/spec must not be updated by the controller")
+				}
+				return c.Update(ctx, obj, opts...)
 			},
 		}).
 		Build()
 
-	controller := CertificateRequestReconciler{
-		Client:   fakeClient,
-		Log:      logrtesting.NewTestLogger(t),
-		Scheme:   scheme,
-		Recorder: record.NewFakeRecorder(10),
+	p := &fakeProvisioner{cert: []byte("cert"), caCert: []byte("cacert")}
+	// Edit the CR between the controller's Get and its status write.
+	p.onSign = func() {
+		tenantEdit := &cmapi.CertificateRequest{}
+		require.NoError(t, fakeClient.Get(ctx, nn, tenantEdit))
+		base := client.MergeFrom(tenantEdit.DeepCopy())
+		tenantEdit.Labels = map[string]string{"x": fmt.Sprintf("%d", time.Now().UnixNano())}
+		require.NoError(t, fakeClient.Patch(ctx, tenantEdit, base))
+	}
+	controller := newArnRecordTestController(t, fakeClient, scheme, p)
+
+	result, err := controller.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+	require.NoError(t, err)
+	assert.Equal(t, ctrl.Result{Requeue: true}, result)
+
+	var cr cmapi.CertificateRequest
+	require.NoError(t, fakeClient.Get(ctx, nn, &cr))
+	cond := cmutil.GetCertificateRequestCondition(&cr, CertificateArnConditionType)
+	if assert.NotNil(t, cond, "issued certificate ARN must be recorded in status") {
+		assert.Equal(t, cmmeta.ConditionTrue, cond.Status)
+		assert.Equal(t, "arn", cond.Message)
+	}
+	assert.Equal(t, "arn", cr.GetAnnotations()[CertificateArnAnnotation],
+		"ARN should also be copied to the informational annotation")
+
+	result, err = controller.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+	require.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, result)
+
+	assert.Equal(t, 1, p.signCalls, "certificate must be issued exactly once")
+	assert.Equal(t, []string{"arn"}, p.getArns)
+
+	require.NoError(t, fakeClient.Get(ctx, nn, &cr))
+	assertCertificateRequestHasReadyCondition(t, cmmeta.ConditionTrue, cmapi.CertificateRequestReasonIssued, &cr)
+	assert.Equal(t, []byte("cert"), cr.Status.Certificate)
+	assert.NotNil(t, cmutil.GetCertificateRequestCondition(&cr, CertificateArnConditionType),
+		"ARN condition must be preserved once the request is Ready")
+}
+
+func TestCertificateRequestReconcile_IgnoresCertificateArnAnnotation(t *testing.T) {
+	scheme := newArnRecordTestScheme(t)
+	objects := newArnRecordTestObjects(
+		cmgen.AddCertificateRequestAnnotations(map[string]string{
+			"aws-privateca-issuer/certificate-arn": "arn:aws:acm-pca:us-east-1:account:certificate-authority/other/certificate/someone-elses",
+		}),
+	)
+	nn := types.NamespacedName{Namespace: "ns1", Name: "cr1"}
+	ctx := context.TODO()
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(objects...).
+		WithStatusSubresource(objects...).
+		Build()
+
+	p := &fakeProvisioner{cert: []byte("cert"), caCert: []byte("cacert")}
+	controller := newArnRecordTestController(t, fakeClient, scheme, p)
+
+	for i := 0; i < 2; i++ {
+		_, err := controller.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+		require.NoError(t, err)
 	}
 
-	GetProvisioner = generateMockGetProvisioner(&fakeProvisioner{cert: []byte("cert"), caCert: []byte("cacert")}, nil)
-	t.Cleanup(awspca.ClearProvisioners)
+	assert.Equal(t, 1, p.signCalls)
+	assert.Equal(t, []string{"arn"}, p.getArns, "only the ARN recorded in status may be fetched")
+}
 
-	result, err := controller.Reconcile(context.TODO(), reconcile.Request{
-		NamespacedName: types.NamespacedName{Namespace: "ns1", Name: "cr1"},
-	})
+func TestCertificateRequestReconcile_RecordArnFailureReturnsError(t *testing.T) {
+	scheme := newArnRecordTestScheme(t)
+	objects := newArnRecordTestObjects()
+	nn := types.NamespacedName{Namespace: "ns1", Name: "cr1"}
 
-	assert.NoError(t, err, "conflict should not return an error")
-	assert.True(t, result.Requeue, "conflict should trigger requeue")
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(objects...).
+		WithStatusSubresource(objects...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				return apierrors.NewServiceUnavailable("apiserver unavailable")
+			},
+		}).
+		Build()
+
+	p := &fakeProvisioner{cert: []byte("cert"), caCert: []byte("cacert")}
+	controller := newArnRecordTestController(t, fakeClient, scheme, p)
+
+	_, err := controller.Reconcile(context.TODO(), reconcile.Request{NamespacedName: nn})
+	assert.Error(t, err)
+}
+
+func TestCertificateRequestReconcile_AnnotationWriteFailureIsIgnored(t *testing.T) {
+	scheme := newArnRecordTestScheme(t)
+	objects := newArnRecordTestObjects()
+	nn := types.NamespacedName{Namespace: "ns1", Name: "cr1"}
+	ctx := context.TODO()
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(objects...).
+		WithStatusSubresource(objects...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if _, ok := obj.(*cmapi.CertificateRequest); ok {
+					return apierrors.NewForbidden(cmapi.Resource("certificaterequests"), "cr1", errors.New("patch not allowed"))
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).
+		Build()
+
+	p := &fakeProvisioner{cert: []byte("cert"), caCert: []byte("cacert")}
+	controller := newArnRecordTestController(t, fakeClient, scheme, p)
+
+	result, err := controller.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+	require.NoError(t, err)
+	assert.Equal(t, ctrl.Result{Requeue: true}, result)
+
+	result, err = controller.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+	require.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, result)
+
+	assert.Equal(t, 1, p.signCalls)
+	var cr cmapi.CertificateRequest
+	require.NoError(t, fakeClient.Get(ctx, nn, &cr))
+	assertCertificateRequestHasReadyCondition(t, cmmeta.ConditionTrue, cmapi.CertificateRequestReasonIssued, &cr)
+	assert.NotContains(t, cr.GetAnnotations(), CertificateArnAnnotation)
 }
