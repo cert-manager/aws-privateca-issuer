@@ -96,7 +96,7 @@
       "versioningTemplate": "semver-coerced"
     },
     {
-      "fileMatch": ["^.github/workflows/on-safe-to-test-label.yml$"],
+      "fileMatch": ["^.github/workflows/(on-safe-to-test-label|on-release).yml$"],
       "matchStrings": ["# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n\\s+HELM_VERSION: (?<currentValue>\\S+)"]
     }
   ],
