@@ -126,10 +126,32 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Point chart at published image
         run: hack/set-chart-image-repository.sh charts/aws-pca-issuer/values.yaml "$PUBLIC_REPOSITORY"
-      - name: Publish Helm chart
-        uses: aws-pca-k8s-plugin-ops-admin/helm-gh-pages@12f5926e622ccae035cf5a3bb8d67ae6db7dc4b7
+      - name: Upload Helm chart
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          token: ${{ secrets.CR_PAT }}
+          name: helm-chart-${{ inputs.chart_branch || 'gh-pages' }}
+          path: charts/
+          include-hidden-files: true
+
+  publish-chart:
+    name: publish chart
+    needs: build
+    runs-on: ubuntu-latest
+    environment: chart-publish
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ inputs.version || github.ref_name }}
+    steps:
+      - name: Download Helm chart
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: helm-chart-${{ inputs.chart_branch || 'gh-pages' }}
+          path: charts/
+      - name: Publish Helm chart
+        uses: aws-pca-k8s-plugin-ops-admin/helm-gh-pages@5bf75ea50cb40e7bc992b34e2398080dce9c7d23
+        with:
+          ssh_key: ${{ secrets.CHART_DEPLOY_KEY }}
           branch: ${{ inputs.chart_branch || 'gh-pages' }}
           charts_url: ${{ inputs.charts_url || 'https://cert-manager.github.io/aws-privateca-issuer' }}
           linting: "off"
