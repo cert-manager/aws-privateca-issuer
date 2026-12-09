@@ -49,22 +49,22 @@ jobs:
           fi
           echo "PRIVATE_REGISTRY=${PRIVATE_REPOSITORY%%/*}" >> "$GITHUB_ENV"
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Setup Dockerx
-        uses: docker/setup-buildx-action@v1
+        uses: docker/setup-buildx-action@f211e3e9ded2d9377c8cadc4489a4e38014bc4c9 # v1.7.0
       - name: Setup AWS Credentials
-        uses: aws-actions/configure-aws-credentials@master
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ inputs.role || 'arn:aws:iam::105154636954:role/GithubActionsPublishRole-prod-us-east-1' }}
           aws-region: us-east-1
       - name: Login to Public ECR
-        uses: docker/login-action@v1
+        uses: docker/login-action@dd4fa0671be5250ee6f50aedf4cb05514abda2c7 # v1.14.1
         with:
           registry: public.ecr.aws
         env:
           AWS_REGION: us-east-1
       - name: Build and push container images
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           build-args: |
             pkg_version=${{ env.VERSION }}
@@ -76,13 +76,13 @@ jobs:
             ${{ env.PUBLIC_REPOSITORY }}:${{ env.VERSION }}
           push: true
       - name: Login to Staging ECR
-        uses: docker/login-action@v1
+        uses: docker/login-action@dd4fa0671be5250ee6f50aedf4cb05514abda2c7 # v1.14.1
         with:
           registry: ${{ env.PRIVATE_REGISTRY }}
         env:
           AWS_REGION: us-east-1
       - name: Build and push arm image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           build-args: |
             pkg_version=${{ env.VERSION }}
@@ -94,7 +94,7 @@ jobs:
             ${{ env.PRIVATE_REPOSITORY }}:${{ env.VERSION }}-arm64
           push: true
       - name: Build and push amd image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           build-args: |
             pkg_version=${{ env.VERSION }}
@@ -106,7 +106,7 @@ jobs:
             ${{ env.PRIVATE_REPOSITORY }}:${{ env.VERSION }}-amd64
           push: true
       - name: Build and push manifest list
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           build-args: |
             pkg_version=${{ env.VERSION }}

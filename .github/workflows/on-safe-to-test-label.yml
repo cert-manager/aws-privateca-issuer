@@ -39,7 +39,7 @@ jobs:
       contents: read
     steps:
       - name: Setup AWS Credentials
-        uses: aws-actions/configure-aws-credentials@master
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: arn:aws:iam::${{ env.E2E_ACCOUNT }}:role/GithubActionsTestingRole-${{ env.E2E_STAGE }}-us-east-1
           aws-region: us-east-1
@@ -145,12 +145,12 @@ jobs:
           echo "go-build=${{ env.GOCACHE }}" >> $GITHUB_OUTPUT
           echo "go-mod=${{ env.GOMODCACHE }}" >> $GITHUB_OUTPUT
       - name: Go-Build Cache # Cache go build cache, used to speedup go test
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ steps.go-cache-paths.outputs.go-build }}
           key: ${{ runner.os }}-go-build-${{ hashFiles('**/go.sum') }}
       - name: Go-Mod Cache # Cache go mod cache, used to speedup builds
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ steps.go-cache-paths.outputs.go-mod }}
           key: ${{ runner.os }}-go-mod-${{ hashFiles('**/go.sum') }}
@@ -296,7 +296,7 @@ jobs:
     if: ${{ (contains(github.event.pull_request.labels.*.name, 'safe to test') && !contains(github.event.pull_request.labels.*.name, 'lgtm') && always()) || (contains(github.event_name, 'workflow_dispatch')) || (github.event_name == 'push' && always()) }} # required to stop the runner even if the error happened in the previous jobs
     steps:
       - name: Setup AWS Credentials
-        uses: aws-actions/configure-aws-credentials@master
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: arn:aws:iam::${{ env.E2E_ACCOUNT }}:role/GithubActionsTestingRole-${{ env.E2E_STAGE }}-us-east-1
           aws-region: us-east-1
