@@ -32,6 +32,16 @@ entries:
     - https://raw.githubusercontent.com/cert-manager/aws-privateca-issuer/gh-pages-beta/aws-privateca-issuer-v1.14.0-4-gc772b6c.tgz
     version: v1.14.0-4-gc772b6c
   - apiVersion: v2
+    appVersion: v1.14.0-16-gc5708fa
+    created: "2026-12-10T21:34:27.835083428Z"
+    description: An addon for cert-manager to sign certificates using AWS PCA
+    digest: 10bdddc3c047de7fa2b68c95fefe7cbcdcfecd4790c1197c7db03d4a19cf9378
+    name: aws-privateca-issuer
+    type: application
+    urls:
+    - https://raw.githubusercontent.com/cert-manager/aws-privateca-issuer/gh-pages-beta/aws-privateca-issuer-v1.14.0-16-gc5708fa.tgz
+    version: v1.14.0-16-gc5708fa
+  - apiVersion: v2
     appVersion: v1.14.0-14-g60270f9
     created: "2026-12-09T16:46:35.50114429Z"
     description: An addon for cert-manager to sign certificates using AWS PCA
@@ -251,4 +261,4 @@ entries:
     urls:
     - https://raw.githubusercontent.com/cert-manager/aws-privateca-issuer/gh-pages-beta/aws-privateca-issuer-v1.9.2-10-ge8bebf3.tgz
     version: v1.9.2-10-ge8bebf3
-generated: "2026-12-09T16:46:35.500355321Z"
+generated: "2026-12-10T21:34:27.834074384Z"
