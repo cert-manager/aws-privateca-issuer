@@ -100,7 +100,7 @@ var collection = new(sync.Map)
 // GenericProvisioner abstracts over the Provisioner type for mocking purposes
 type GenericProvisioner interface {
 	Get(ctx context.Context, cr *cmapi.CertificateRequest, certArn string, log logr.Logger) ([]byte, []byte, error)
-	Sign(ctx context.Context, cr *cmapi.CertificateRequest, pcaTemplateName string, log logr.Logger) error
+	Sign(ctx context.Context, cr *cmapi.CertificateRequest, pcaTemplateName string, issuedAt time.Time, log logr.Logger) ([]byte, []byte, error)
 }
 
 // acmPCAClient abstracts over the methods used from acmpca.Client
@@ -115,7 +115,6 @@ type PCAProvisioner struct {
 	pcaClient        acmPCAClient
 	arn              string
 	signingAlgorithm *acmpcatypes.SigningAlgorithm
-	clock            func() time.Time
 	notBeforeOffset  *metav1.Duration
 }
 
@@ -268,13 +267,11 @@ func idempotencyToken(cr *cmapi.CertificateRequest) string {
 }
 
 // Sign takes a certificate request and signs it using PCA
-func (p *PCAProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest, pcaTemplateName string, log logr.Logger) error {
+func (p *PCAProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest, pcaTemplateName string, issuedAt time.Time, log logr.Logger) ([]byte, []byte, error) {
 	block, _ := pem.Decode(cr.Spec.Request)
 	if block == nil {
-		return fmt.Errorf("failed to decode CSR")
+		return nil, nil, fmt.Errorf("failed to decode CSR")
 	}
-
-	issuedAt := p.now()
 
 	validityExpiration := issuedAt.Unix() + DEFAULT_DURATION
 	if cr.Spec.Duration != nil {
@@ -286,7 +283,7 @@ func (p *PCAProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest,
 
 	err := getSigningAlgorithm(ctx, p)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 
 	pcaTemplateArn := buildTemplateArn(p.arn, cr.Spec, pcaTemplateName)
@@ -302,19 +299,24 @@ func (p *PCAProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest,
 		},
 		IdempotencyToken:  aws.String(token),
 		ValidityNotBefore: notBeforeValidity(issuedAt, p.notBeforeOffset),
+		ReturnValues:      acmpcatypes.IssueCertificateReturnValueCertificate,
 	}
 
 	issueOutput, err := p.pcaClient.IssueCertificate(ctx, &issueParams)
 
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 
 	metav1.SetMetaDataAnnotation(&cr.ObjectMeta, "aws-privateca-issuer/certificate-arn", *issueOutput.CertificateArn)
 
 	log.Info("Issued certificate with arn: " + *issueOutput.CertificateArn)
 
-	return nil
+	if issueOutput.Certificate == nil || issueOutput.CertificateChain == nil {
+		return nil, nil, nil
+	}
+
+	return buildCertificateBundle(*issueOutput.Certificate, *issueOutput.CertificateChain)
 }
 
 func (p *PCAProvisioner) Get(ctx context.Context, cr *cmapi.CertificateRequest, certArn string, log logr.Logger) ([]byte, []byte, error) {
@@ -328,17 +330,22 @@ func (p *PCAProvisioner) Get(ctx context.Context, cr *cmapi.CertificateRequest, 
 		return nil, nil, err
 	}
 
-	certPem := []byte(*getOutput.Certificate + "\n")
-	chainPem := []byte(*getOutput.CertificateChain)
-	chainIntCAs, rootCA, err := splitRootCACertificate(chainPem)
+	certPem, rootCA, err := buildCertificateBundle(*getOutput.Certificate, *getOutput.CertificateChain)
 	if err != nil {
 		return nil, nil, err
 	}
-	certPem = append(certPem, chainIntCAs...)
 
 	log.Info("Created certificate with arn: " + certArn)
 
 	return certPem, rootCA, nil
+}
+
+func buildCertificateBundle(certificate, chain string) ([]byte, []byte, error) {
+	chainIntCAs, rootCA, err := splitRootCACertificate([]byte(chain))
+	if err != nil {
+		return nil, nil, err
+	}
+	return append([]byte(certificate+"\n"), chainIntCAs...), rootCA, nil
 }
 
 func getSigningAlgorithm(ctx context.Context, p *PCAProvisioner) error {
@@ -357,14 +364,6 @@ func getSigningAlgorithm(ctx context.Context, p *PCAProvisioner) error {
 
 	p.signingAlgorithm = &describeOutput.CertificateAuthority.CertificateAuthorityConfiguration.SigningAlgorithm
 	return nil
-}
-
-func (p *PCAProvisioner) now() time.Time {
-	if p.clock != nil {
-		return p.clock()
-	}
-
-	return time.Now()
 }
 
 func notBeforeValidity(issuedAt time.Time, offset *metav1.Duration) *acmpcatypes.Validity {
@@ -426,7 +425,7 @@ func splitRootCACertificate(caCertChainPem []byte) ([]byte, []byte, error) {
 		if err := pem.Encode(&encBuf, block); err != nil {
 			return nil, nil, err
 		}
-		if len(rest) > 0 {
+		if len(bytes.TrimSpace(rest)) > 0 {
 			caChainCerts = append(caChainCerts, encBuf.Bytes()...)
 			caCertChainPem = rest
 		} else {
