@@ -55,4 +55,5 @@ jobs:
       architecture: ${{ matrix.architecture }}
       chart_repository: ${{ inputs.charts_url }}
       chart_version: ${{ inputs.version }}
+      chart_digest: ${{ needs.publish.outputs.chart_digest }}
       image_repository: public.ecr.aws/${{ inputs.registry_alias }}/${{ github.repository_owner }}-${{ github.event.repository.name }}${{ inputs.repository_suffix }}
