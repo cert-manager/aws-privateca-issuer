@@ -36,16 +36,9 @@ print_line_separation() {
 }
 
 set_variables() {
-  HELM_REPO="${HELM_REPO:?HELM_REPO must be set to the Helm repository URL to test}"
-  HELM_CHART_VERSION="${HELM_CHART_VERSION:-}"
+  HELM_CHART_FILE="${HELM_CHART_FILE:?HELM_CHART_FILE must be set to the chart archive to test}"
   EXPECTED_IMAGE="${EXPECTED_IMAGE:-}"
-  HELM_REPO_NAME="awspca"
   K8S_NAMESPACE="default"
-  HELM_CHART_NAME="$HELM_REPO_NAME/aws-privateca-issuer"
-  HELM_INSTALL_ARGS=(--generate-name)
-  if [[ -n "$HELM_CHART_VERSION" ]]; then
-    HELM_INSTALL_ARGS+=(--version "$HELM_CHART_VERSION")
-  fi
 }
 
 clean_up() {
@@ -67,13 +60,9 @@ main() {
 
   clean_up
 
-  echo "Adding Helm repository $HELM_REPO as $HELM_REPO_NAME ... "
-  helm repo add "$HELM_REPO_NAME" "$HELM_REPO" --force-update 1>/dev/null
-  helm repo update "$HELM_REPO_NAME" 1>/dev/null
+  echo "Installing the Helm Chart $HELM_CHART_FILE in namespace $K8S_NAMESPACE ... "
 
-  echo "Installing the Helm Chart $HELM_CHART_NAME in namespace $K8S_NAMESPACE ... "
-
-  RELEASE_NAME=$(helm install ${HELM_INSTALL_ARGS[@]+"${HELM_INSTALL_ARGS[@]}"} "$HELM_CHART_NAME" --namespace "$K8S_NAMESPACE" -o json | jq -r ".name")
+  RELEASE_NAME=$(helm install --generate-name "$HELM_CHART_FILE" --namespace "$K8S_NAMESPACE" -o json | jq -r ".name")
 
   echo "Helm release $RELEASE_NAME installed."
   trap 'helm uninstall --namespace "$K8S_NAMESPACE" "$RELEASE_NAME" >/dev/null 2>&1' EXIT
