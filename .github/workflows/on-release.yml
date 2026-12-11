@@ -24,6 +24,10 @@ on:
       charts_url:
         required: true
         type: string
+    outputs:
+      chart_digest:
+        description: "sha256 of the chart .tgz pushed to chart_branch"
+        value: ${{ jobs.publish-chart.outputs.chart_digest }}
 
 env:
   ECR_USER_AGENT: aws-privateca-issuer
@@ -140,6 +144,8 @@ jobs:
     environment: chart-publish
     permissions:
       contents: read
+    outputs:
+      chart_digest: ${{ steps.publish.outputs.chart_digest }}
     env:
       VERSION: ${{ inputs.version || github.ref_name }}
     steps:
@@ -149,7 +155,8 @@ jobs:
           name: helm-chart-${{ inputs.chart_branch || 'gh-pages' }}
           path: charts/
       - name: Publish Helm chart
-        uses: aws-pca-k8s-plugin-ops-admin/helm-gh-pages@5bf75ea50cb40e7bc992b34e2398080dce9c7d23
+        id: publish
+        uses: aws-pca-k8s-plugin-ops-admin/helm-gh-pages@96a2992216b7b8ede1b637275bd3939212da3f3a
         with:
           ssh_key: ${{ secrets.CHART_DEPLOY_KEY }}
           branch: ${{ inputs.chart_branch || 'gh-pages' }}

@@ -14,6 +14,10 @@ on:
         required: false
         type: string
         default: ''
+      chart_digest:
+        required: false
+        type: string
+        default: ''
       image_repository:
         required: false
         type: string
@@ -86,6 +90,8 @@ jobs:
     env:
       CHART_REPOSITORY: ${{ inputs.chart_repository }}
       CHART_VERSION: ${{ inputs.chart_version }}
+      CHART_DIGEST: ${{ inputs.chart_digest }}
+      CHART_FILE: ${{ inputs.chart_version != '' && '/tmp/aws-privateca-issuer.tgz' || '' }}
     steps:
       - name: Install Git
         run: sudo yum install git -y
@@ -191,7 +197,7 @@ jobs:
           echo HOME=$HOME >> $GITHUB_ENV
       - name: Wait for published chart
         if: ${{ inputs.chart_version != '' }}
-        run: hack/wait-for-chart.sh "$CHART_REPOSITORY" "$CHART_VERSION"
+        run: hack/wait-for-chart.sh "$CHART_REPOSITORY" "$CHART_VERSION" "$CHART_DIGEST" "$CHART_FILE"
       - name: Run test cases with EC2 Instance Profiles and K8s Secret
         run: |
           make cluster
