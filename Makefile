@@ -263,6 +263,8 @@ kind-cluster: ${KIND}
 	${KIND} get clusters | grep ${K8S_CLUSTER_NAME} || \
 	${KIND} create cluster --name ${K8S_CLUSTER_NAME} --config=/tmp/config.yaml
 	${KIND} get kubeconfig --name ${K8S_CLUSTER_NAME} > ${TEST_KUBECONFIG_LOCATION}
+	#kind ships a fixed, publicly known bootstrap token, and a single-node cluster never uses it
+	kubectl -n kube-system delete secret --field-selector type=bootstrap.kubernetes.io/token --kubeconfig=${TEST_KUBECONFIG_LOCATION} || exit 1
 	kubectl apply -f e2e/kind_config/registry_configmap.yaml --kubeconfig=${TEST_KUBECONFIG_LOCATION}
 	#Create namespace and service account
 	kubectl get namespace ${NAMESPACE} --kubeconfig=${TEST_KUBECONFIG_LOCATION} || \
