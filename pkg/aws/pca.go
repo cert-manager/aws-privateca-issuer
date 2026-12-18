@@ -100,7 +100,8 @@ var collection = new(sync.Map)
 // GenericProvisioner abstracts over the Provisioner type for mocking purposes
 type GenericProvisioner interface {
 	Get(ctx context.Context, cr *cmapi.CertificateRequest, certArn string, log logr.Logger) ([]byte, []byte, error)
-	Sign(ctx context.Context, cr *cmapi.CertificateRequest, pcaTemplateName string, log logr.Logger) error
+	// Sign returns the ARN of the issued certificate.
+	Sign(ctx context.Context, cr *cmapi.CertificateRequest, pcaTemplateName string, log logr.Logger) (string, error)
 }
 
 // acmPCAClient abstracts over the methods used from acmpca.Client
@@ -268,10 +269,10 @@ func idempotencyToken(cr *cmapi.CertificateRequest) string {
 }
 
 // Sign takes a certificate request and signs it using PCA
-func (p *PCAProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest, pcaTemplateName string, log logr.Logger) error {
+func (p *PCAProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest, pcaTemplateName string, log logr.Logger) (string, error) {
 	block, _ := pem.Decode(cr.Spec.Request)
 	if block == nil {
-		return fmt.Errorf("failed to decode CSR")
+		return "", fmt.Errorf("failed to decode CSR")
 	}
 
 	issuedAt := p.now()
@@ -286,7 +287,7 @@ func (p *PCAProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest,
 
 	err := getSigningAlgorithm(ctx, p)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	pcaTemplateArn := buildTemplateArn(p.arn, cr.Spec, pcaTemplateName)
@@ -307,14 +308,12 @@ func (p *PCAProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest,
 	issueOutput, err := p.pcaClient.IssueCertificate(ctx, &issueParams)
 
 	if err != nil {
-		return err
+		return "", err
 	}
-
-	metav1.SetMetaDataAnnotation(&cr.ObjectMeta, "aws-privateca-issuer/certificate-arn", *issueOutput.CertificateArn)
 
 	log.Info("Issued certificate with arn: " + *issueOutput.CertificateArn)
 
-	return nil
+	return *issueOutput.CertificateArn, nil
 }
 
 func (p *PCAProvisioner) Get(ctx context.Context, cr *cmapi.CertificateRequest, certArn string, log logr.Logger) ([]byte, []byte, error) {

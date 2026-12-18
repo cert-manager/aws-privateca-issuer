@@ -54,12 +54,21 @@ type CertificateRequestReconciler struct {
 	CredentialOptions      awspca.CredentialOptions
 }
 
+const (
+	// CertificateArnConditionType records the issued certificate ARN in its message.
+	CertificateArnConditionType   cmapi.CertificateRequestConditionType = "PCACertificateIssued"
+	CertificateArnConditionReason string                                = "CertificateArnRecorded"
+
+	// CertificateArnAnnotation is informational only; it is never read.
+	CertificateArnAnnotation = "aws-privateca-issuer/certificate-arn"
+)
+
 // We put this in a variable to easily mock it
 var (
 	GetProvisioner = awspca.GetProvisioner
 )
 
-// +kubebuilder:rbac:groups=cert-manager.io,resources=certificaterequests,verbs=get;list;watch;update
+// +kubebuilder:rbac:groups=cert-manager.io,resources=certificaterequests,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificaterequests/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
@@ -174,30 +183,27 @@ func (r *CertificateRequestReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, err
 	}
 
-	certArn, exists := cr.ObjectMeta.GetAnnotations()["aws-privateca-issuer/certificate-arn"]
-	if !exists {
+	certArn := issuedCertificateArn(cr)
+	if certArn == "" {
 		var pcaTemplateName string
 		if iss.GetSpec().PCATemplate != nil {
 			pcaTemplateName = iss.GetSpec().PCATemplate.DefaultTemplateName
 		}
-		err := provisioner.Sign(ctx, cr, pcaTemplateName, log)
+		issuedArn, err := provisioner.Sign(ctx, cr, pcaTemplateName, log)
 		if err != nil {
 			log.Error(err, "failed to request certificate from PCA")
 			return ctrl.Result{}, r.setStatus(ctx, cr, cmmeta.ConditionFalse, cmapi.CertificateRequestReasonFailed, "failed to request certificate from PCA: "+err.Error())
 		}
 
-		err = r.Client.Update(ctx, cr)
-		if err != nil {
-			if apierrors.IsConflict(err) {
-				log.Info("conflict updating CertificateRequest, will requeue")
-				return ctrl.Result{Requeue: true}, nil
-			}
+		if err := r.recordIssuedCertificateArn(ctx, cr, issuedArn); err != nil {
+			log.Error(err, "failed to record issued certificate ARN", "certificateArn", issuedArn)
 			return ctrl.Result{}, err
 		}
+		r.annotateIssuedCertificateArn(ctx, cr, issuedArn, log)
 		return ctrl.Result{Requeue: true}, nil
 	}
 
-	pem, ca, err := provisioner.Get(ctx, cr, certArn, log)
+	certPem, ca, err := provisioner.Get(ctx, cr, certArn, log)
 	if err != nil {
 		var errorType *acmpcatypes.RequestInProgressException
 		if errors.As(err, &errorType) {
@@ -209,7 +215,7 @@ func (r *CertificateRequestReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, r.setStatus(ctx, cr, cmmeta.ConditionFalse, cmapi.CertificateRequestReasonFailed, "failed to issue certificate from PCA: "+err.Error())
 	}
 
-	cr.Status.Certificate = pem
+	cr.Status.Certificate = certPem
 	cr.Status.CA = ca
 	return ctrl.Result{}, r.setStatus(ctx, cr, cmmeta.ConditionTrue, cmapi.CertificateRequestReasonIssued, "certificate issued")
 }
@@ -228,6 +234,29 @@ func isReady(issuer api.GenericIssuer) bool {
 		}
 	}
 	return false
+}
+
+func issuedCertificateArn(cr *cmapi.CertificateRequest) string {
+	cond := cmutil.GetCertificateRequestCondition(cr, CertificateArnConditionType)
+	if cond == nil || cond.Status != cmmeta.ConditionTrue {
+		return ""
+	}
+	return cond.Message
+}
+
+// The merge patch has no resourceVersion, so unrelated edits can't conflict with it.
+func (r *CertificateRequestReconciler) recordIssuedCertificateArn(ctx context.Context, cr *cmapi.CertificateRequest, certArn string) error {
+	patch := client.MergeFrom(cr.DeepCopy())
+	cmutil.SetCertificateRequestCondition(cr, CertificateArnConditionType, cmmeta.ConditionTrue, CertificateArnConditionReason, certArn)
+	return r.Client.Status().Patch(ctx, cr, patch)
+}
+
+func (r *CertificateRequestReconciler) annotateIssuedCertificateArn(ctx context.Context, cr *cmapi.CertificateRequest, certArn string, log logr.Logger) {
+	patch := client.MergeFrom(cr.DeepCopy())
+	metav1.SetMetaDataAnnotation(&cr.ObjectMeta, CertificateArnAnnotation, certArn)
+	if err := r.Client.Patch(ctx, cr, patch); err != nil {
+		log.Error(err, "failed to set certificate ARN annotation; continuing", "certificateArn", certArn)
+	}
 }
 
 func (r *CertificateRequestReconciler) setStatus(ctx context.Context, cr *cmapi.CertificateRequest, status cmmeta.ConditionStatus, reason, message string) error {
