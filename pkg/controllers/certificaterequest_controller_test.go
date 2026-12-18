@@ -53,13 +53,22 @@ type fakeProvisioner struct {
 	caCert          []byte
 	getErr          error
 	signErr         error
+	async           bool
 	pcaTemplateName string
+	issuedAts       []time.Time
 }
 
-func (p *fakeProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest, pcaTemplateName string, log logr.Logger) error {
+func (p *fakeProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest, pcaTemplateName string, issuedAt time.Time, log logr.Logger) ([]byte, []byte, error) {
 	p.pcaTemplateName = pcaTemplateName
-	metav1.SetMetaDataAnnotation(&cr.ObjectMeta, "aws-privateca-issuer/certificate-arn", "arn")
-	return p.signErr
+	p.issuedAts = append(p.issuedAts, issuedAt)
+	if p.signErr != nil {
+		return nil, nil, p.signErr
+	}
+	metav1.SetMetaDataAnnotation(&cr.ObjectMeta, certificateArnAnnotation, "arn")
+	if p.async {
+		return nil, nil, nil
+	}
+	return p.cert, p.caCert, nil
 }
 
 func (p *fakeProvisioner) Get(ctx context.Context, cr *cmapi.CertificateRequest, certArn string, log logr.Logger) ([]byte, []byte, error) {
@@ -84,10 +93,71 @@ func TestCertificateRequestReconcile(t *testing.T) {
 		expectedCertificate          []byte
 		expectedCACertificate        []byte
 		expectedTemplate             string
+		expectNoCertArn              bool
 		mockProvisioner              func(context.Context, client.Client, issuerapi.GenericIssuer, awspca.CredentialOptions) (awspca.GenericProvisioner, error)
 	}
 	tests := map[string]testCase{
 		"success-issuer": {
+			name: types.NamespacedName{Namespace: "ns1", Name: "cr1"},
+			objects: []client.Object{
+				cmgen.CertificateRequest(
+					"cr1",
+					cmgen.SetCertificateRequestNamespace("ns1"),
+					cmgen.SetCertificateRequestIssuer(cmmeta.IssuerReference{
+						Name:  "issuer1",
+						Group: issuerapi.GroupVersion.Group,
+						Kind:  "AWSPCAIssuer",
+					}),
+					cmgen.SetCertificateRequestStatusCondition(cmapi.CertificateRequestCondition{
+						Type:   cmapi.CertificateRequestConditionReady,
+						Status: cmmeta.ConditionUnknown,
+					}),
+				),
+				&issuerapi.AWSPCAIssuer{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "issuer1",
+						Namespace: "ns1",
+					},
+					Spec: issuerapi.AWSPCAIssuerSpec{
+						SecretRef: issuerapi.AWSCredentialsSecretReference{
+							SecretReference: v1.SecretReference{
+								Name:      "issuer1-credentials",
+								Namespace: "ns1",
+							},
+						},
+						Region: "us-east-1",
+						Arn:    "arn:aws:acm-pca:us-east-1:account:certificate-authority/12345678-1234-1234-1234-123456789012",
+					},
+					Status: issuerapi.AWSPCAIssuerStatus{
+						Conditions: []metav1.Condition{
+							{
+								Type:   issuerapi.ConditionTypeReady,
+								Status: metav1.ConditionTrue,
+							},
+						},
+					},
+				},
+				&v1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "issuer1-credentials",
+						Namespace: "ns1",
+					},
+					Data: map[string][]byte{
+						"AWS_ACCESS_KEY_ID":     []byte("ZXhhbXBsZQ=="),
+						"AWS_SECRET_ACCESS_KEY": []byte("ZXhhbXBsZQ=="),
+					},
+				},
+			},
+			expectedSignResult:           ctrl.Result{},
+			expectedGetResult:            ctrl.Result{},
+			expectedReadyConditionStatus: cmmeta.ConditionTrue,
+			expectedReadyConditionReason: cmapi.CertificateRequestReasonIssued,
+			expectedError:                false,
+			expectedCertificate:          []byte("cert"),
+			expectedCACertificate:        []byte("cacert"),
+			mockProvisioner:              generateMockGetProvisioner(&fakeProvisioner{caCert: []byte("cacert"), cert: []byte("cert")}, nil),
+		},
+		"success-issuer-async-fallback": {
 			name: types.NamespacedName{Namespace: "ns1", Name: "cr1"},
 			objects: []client.Object{
 				cmgen.CertificateRequest(
@@ -145,7 +215,7 @@ func TestCertificateRequestReconcile(t *testing.T) {
 			expectedError:                false,
 			expectedCertificate:          []byte("cert"),
 			expectedCACertificate:        []byte("cacert"),
-			mockProvisioner:              generateMockGetProvisioner(&fakeProvisioner{caCert: []byte("cacert"), cert: []byte("cert")}, nil),
+			mockProvisioner:              generateMockGetProvisioner(&fakeProvisioner{caCert: []byte("cacert"), cert: []byte("cert"), async: true}, nil),
 		},
 		"success-cluster-issuer": {
 			name: types.NamespacedName{Namespace: "ns1", Name: "cr1"},
@@ -195,7 +265,7 @@ func TestCertificateRequestReconcile(t *testing.T) {
 					},
 				},
 			},
-			expectedSignResult:           ctrl.Result{Requeue: true},
+			expectedSignResult:           ctrl.Result{},
 			expectedGetResult:            ctrl.Result{},
 			expectedReadyConditionStatus: cmmeta.ConditionTrue,
 			expectedReadyConditionReason: cmapi.CertificateRequestReasonIssued,
@@ -256,7 +326,7 @@ func TestCertificateRequestReconcile(t *testing.T) {
 					},
 				},
 			},
-			expectedSignResult:           ctrl.Result{Requeue: true},
+			expectedSignResult:           ctrl.Result{},
 			expectedGetResult:            ctrl.Result{},
 			expectedReadyConditionStatus: cmmeta.ConditionTrue,
 			expectedReadyConditionReason: cmapi.CertificateRequestReasonIssued,
@@ -627,6 +697,65 @@ func TestCertificateRequestReconcile(t *testing.T) {
 			expectedError:                false,
 			mockProvisioner:              generateMockGetProvisioner(&fakeProvisioner{signErr: errors.New("Sign Failure")}, nil),
 		},
+		"pending-sign-in-progress": {
+			name: types.NamespacedName{Namespace: "ns1", Name: "cr1"},
+			objects: []client.Object{
+				cmgen.CertificateRequest(
+					"cr1",
+					cmgen.SetCertificateRequestNamespace("ns1"),
+					cmgen.SetCertificateRequestIssuer(cmmeta.IssuerReference{
+						Name:  "issuer1",
+						Group: issuerapi.GroupVersion.Group,
+						Kind:  "AWSPCAIssuer",
+					}),
+					cmgen.SetCertificateRequestStatusCondition(cmapi.CertificateRequestCondition{
+						Type:   cmapi.CertificateRequestConditionReady,
+						Status: cmmeta.ConditionUnknown,
+					}),
+				),
+				&issuerapi.AWSPCAIssuer{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "issuer1",
+						Namespace: "ns1",
+					},
+					Spec: issuerapi.AWSPCAIssuerSpec{
+						SecretRef: issuerapi.AWSCredentialsSecretReference{
+							SecretReference: v1.SecretReference{
+								Name:      "issuer1-credentials",
+								Namespace: "ns1",
+							},
+						},
+						Region: "us-east-1",
+						Arn:    "arn:aws:acm-pca:us-east-1:account:certificate-authority/12345678-1234-1234-1234-123456789012",
+					},
+					Status: issuerapi.AWSPCAIssuerStatus{
+						Conditions: []metav1.Condition{
+							{
+								Type:   issuerapi.ConditionTypeReady,
+								Status: metav1.ConditionTrue,
+							},
+						},
+					},
+				},
+				&v1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "issuer1-credentials",
+						Namespace: "ns1",
+					},
+					Data: map[string][]byte{
+						"AWS_ACCESS_KEY_ID":     []byte("ZXhhbXBsZQ=="),
+						"AWS_SECRET_ACCESS_KEY": []byte("ZXhhbXBsZQ=="),
+					},
+				},
+			},
+			expectedSignResult:           ctrl.Result{Requeue: true},
+			expectedGetResult:            ctrl.Result{Requeue: true},
+			expectedReadyConditionStatus: cmmeta.ConditionFalse,
+			expectedReadyConditionReason: cmapi.CertificateRequestReasonPending,
+			expectedError:                false,
+			expectNoCertArn:              true,
+			mockProvisioner:              generateMockGetProvisioner(&fakeProvisioner{signErr: &acmpcatypes.RequestInProgressException{}}, nil),
+		},
 		"failure-namespaced-issuer-missing-does-not-use-cluster-issuer": {
 			name: types.NamespacedName{Namespace: "ns1", Name: "cr1"},
 			objects: []client.Object{
@@ -803,6 +932,9 @@ func TestCertificateRequestReconcile(t *testing.T) {
 				if tc.expectedReadyConditionStatus != "" {
 					assertCertificateRequestHasReadyCondition(t, tc.expectedReadyConditionStatus, tc.expectedReadyConditionReason, &cr)
 				}
+				if tc.expectNoCertArn {
+					assert.NotContains(t, cr.GetAnnotations(), certificateArnAnnotation)
+				}
 				if tc.expectedCertificate != nil {
 					assert.Equal(t, tc.expectedCertificate, cr.Status.Certificate)
 				}
@@ -889,6 +1021,7 @@ func TestCertificateRequestReconcile_UpdateConflict(t *testing.T) {
 		Log:      logrtesting.NewTestLogger(t),
 		Scheme:   scheme,
 		Recorder: record.NewFakeRecorder(10),
+		Clock:    clocktesting.NewFakeClock(time.Now()),
 	}
 
 	GetProvisioner = generateMockGetProvisioner(&fakeProvisioner{cert: []byte("cert"), caCert: []byte("cacert")}, nil)
@@ -900,4 +1033,141 @@ func TestCertificateRequestReconcile_UpdateConflict(t *testing.T) {
 
 	assert.NoError(t, err, "conflict should not return an error")
 	assert.True(t, result.Requeue, "conflict should trigger requeue")
+}
+
+func issuedAtTestObjects(annotations map[string]string) []client.Object {
+	return []client.Object{
+		cmgen.CertificateRequest(
+			"cr1",
+			cmgen.SetCertificateRequestNamespace("ns1"),
+			cmgen.SetCertificateRequestIssuer(cmmeta.IssuerReference{
+				Name:  "issuer1",
+				Group: issuerapi.GroupVersion.Group,
+				Kind:  "AWSPCAIssuer",
+			}),
+			cmgen.SetCertificateRequestStatusCondition(cmapi.CertificateRequestCondition{
+				Type:   cmapi.CertificateRequestConditionReady,
+				Status: cmmeta.ConditionUnknown,
+			}),
+			cmgen.AddCertificateRequestAnnotations(annotations),
+		),
+		&issuerapi.AWSPCAIssuer{
+			ObjectMeta: metav1.ObjectMeta{Name: "issuer1", Namespace: "ns1"},
+			Spec: issuerapi.AWSPCAIssuerSpec{
+				Region: "us-east-1",
+				Arn:    "arn:aws:acm-pca:us-east-1:account:certificate-authority/12345678-1234-1234-1234-123456789012",
+			},
+			Status: issuerapi.AWSPCAIssuerStatus{
+				Conditions: []metav1.Condition{{Type: issuerapi.ConditionTypeReady, Status: metav1.ConditionTrue}},
+			},
+		},
+	}
+}
+
+func TestCertificateRequestReconcile_IssuedAt(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, issuerapi.AddToScheme(scheme))
+	require.NoError(t, cmapi.AddToScheme(scheme))
+	require.NoError(t, v1.AddToScheme(scheme))
+
+	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	name := types.NamespacedName{Namespace: "ns1", Name: "cr1"}
+
+	newController := func(t *testing.T, objects []client.Object, p *fakeProvisioner, fakeClock *clocktesting.FakeClock) (CertificateRequestReconciler, client.Client) {
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(objects...).
+			WithStatusSubresource(objects...).
+			Build()
+		GetProvisioner = generateMockGetProvisioner(p, nil)
+		t.Cleanup(awspca.ClearProvisioners)
+		return CertificateRequestReconciler{
+			Client:            fakeClient,
+			Log:               logrtesting.NewTestLogger(t),
+			Scheme:            scheme,
+			Recorder:          record.NewFakeRecorder(10),
+			CredentialOptions: awspca.CredentialOptions{IssuerAmbientCredentials: true},
+			Clock:             fakeClock,
+		}, fakeClient
+	}
+
+	t.Run("retries reuse the first issue time", func(t *testing.T) {
+		fakeClock := clocktesting.NewFakeClock(start)
+		p := &fakeProvisioner{signErr: &acmpcatypes.RequestInProgressException{}}
+		controller, fakeClient := newController(t, issuedAtTestObjects(nil), p, fakeClock)
+
+		for range 3 {
+			result, err := controller.Reconcile(context.TODO(), reconcile.Request{NamespacedName: name})
+			require.NoError(t, err)
+			assert.Equal(t, ctrl.Result{Requeue: true}, result)
+			fakeClock.Step(30 * time.Second)
+		}
+
+		require.Len(t, p.issuedAts, 3)
+		for _, issuedAt := range p.issuedAts {
+			assert.True(t, start.Equal(issuedAt), "expected %s, got %s", start, issuedAt)
+		}
+
+		var cr cmapi.CertificateRequest
+		require.NoError(t, fakeClient.Get(context.TODO(), name, &cr))
+		assert.Equal(t, start.Format(time.RFC3339), cr.GetAnnotations()[issuedAtAnnotation])
+	})
+
+	t.Run("issued in the same reconcile", func(t *testing.T) {
+		fakeClock := clocktesting.NewFakeClock(start)
+		p := &fakeProvisioner{cert: []byte("cert"), caCert: []byte("cacert")}
+		controller, fakeClient := newController(t, issuedAtTestObjects(nil), p, fakeClock)
+
+		result, err := controller.Reconcile(context.TODO(), reconcile.Request{NamespacedName: name})
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, result)
+
+		var cr cmapi.CertificateRequest
+		require.NoError(t, fakeClient.Get(context.TODO(), name, &cr))
+		assertCertificateRequestHasReadyCondition(t, cmmeta.ConditionTrue, cmapi.CertificateRequestReasonIssued, &cr)
+		assert.Equal(t, []byte("cert"), cr.Status.Certificate)
+		assert.Equal(t, start.Format(time.RFC3339), cr.GetAnnotations()[issuedAtAnnotation])
+		assert.Equal(t, "arn", cr.GetAnnotations()[certificateArnAnnotation])
+	})
+
+	failureCases := map[string]struct {
+		annotations map[string]string
+		elapsed     time.Duration
+	}{
+		"retry window closed": {
+			annotations: map[string]string{issuedAtAnnotation: start.Format(time.RFC3339)},
+			elapsed:     issueRetryWindow,
+		},
+		"invalid issued-at annotation": {
+			annotations: map[string]string{issuedAtAnnotation: "not-a-time"},
+		},
+	}
+	for caseName, tc := range failureCases {
+		t.Run(caseName, func(t *testing.T) {
+			fakeClock := clocktesting.NewFakeClock(start.Add(tc.elapsed))
+			p := &fakeProvisioner{cert: []byte("cert"), caCert: []byte("cacert")}
+			controller, fakeClient := newController(t, issuedAtTestObjects(tc.annotations), p, fakeClock)
+
+			result, err := controller.Reconcile(context.TODO(), reconcile.Request{NamespacedName: name})
+			require.NoError(t, err)
+			assert.Equal(t, ctrl.Result{}, result)
+			assert.Empty(t, p.issuedAts, "Sign must not be called")
+
+			var cr cmapi.CertificateRequest
+			require.NoError(t, fakeClient.Get(context.TODO(), name, &cr))
+			assertCertificateRequestHasReadyCondition(t, cmmeta.ConditionFalse, cmapi.CertificateRequestReasonFailed, &cr)
+		})
+	}
+
+	t.Run("retry just inside the window still signs", func(t *testing.T) {
+		fakeClock := clocktesting.NewFakeClock(start.Add(issueRetryWindow - time.Second))
+		p := &fakeProvisioner{cert: []byte("cert"), caCert: []byte("cacert")}
+		annotations := map[string]string{issuedAtAnnotation: start.Format(time.RFC3339)}
+		controller, _ := newController(t, issuedAtTestObjects(annotations), p, fakeClock)
+
+		_, err := controller.Reconcile(context.TODO(), reconcile.Request{NamespacedName: name})
+		require.NoError(t, err)
+		require.Len(t, p.issuedAts, 1)
+		assert.True(t, start.Equal(p.issuedAts[0]))
+	})
 }

@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	acmpcatypes "github.com/aws/aws-sdk-go-v2/service/acmpca/types"
 	awspca "github.com/cert-manager/aws-privateca-issuer/pkg/aws"
@@ -57,6 +58,15 @@ type CertificateRequestReconciler struct {
 // We put this in a variable to easily mock it
 var (
 	GetProvisioner = awspca.GetProvisioner
+)
+
+const (
+	certificateArnAnnotation = "aws-privateca-issuer/certificate-arn"
+	issuedAtAnnotation       = "aws-privateca-issuer/issued-at"
+
+	// PCA only replays a retried IssueCertificate request for five minutes, after which the same request
+	// issues a new certificate. Stop retrying with a minute to spare.
+	issueRetryWindow = 4 * time.Minute
 )
 
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificaterequests,verbs=get;list;watch;update
@@ -174,14 +184,42 @@ func (r *CertificateRequestReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, err
 	}
 
-	certArn, exists := cr.ObjectMeta.GetAnnotations()["aws-privateca-issuer/certificate-arn"]
+	certArn, exists := cr.ObjectMeta.GetAnnotations()[certificateArnAnnotation]
 	if !exists {
+		issuedAtValue, hasIssuedAt := cr.ObjectMeta.GetAnnotations()[issuedAtAnnotation]
+		if !hasIssuedAt {
+			issuedAtValue = r.Clock.Now().UTC().Format(time.RFC3339)
+			metav1.SetMetaDataAnnotation(&cr.ObjectMeta, issuedAtAnnotation, issuedAtValue)
+			if err := r.Client.Update(ctx, cr); err != nil {
+				if apierrors.IsConflict(err) {
+					log.Info("conflict updating CertificateRequest, will requeue")
+					return ctrl.Result{Requeue: true}, nil
+				}
+				return ctrl.Result{}, err
+			}
+		}
+
+		issuedAt, err := time.Parse(time.RFC3339, issuedAtValue)
+		if err != nil {
+			log.Error(err, "invalid issued-at annotation")
+			return ctrl.Result{}, r.setStatus(ctx, cr, cmmeta.ConditionFalse, cmapi.CertificateRequestReasonFailed, "invalid "+issuedAtAnnotation+" annotation: "+err.Error())
+		}
+		if r.Clock.Since(issuedAt) >= issueRetryWindow {
+			log.Info("certificate was not issued before the retry window closed")
+			return ctrl.Result{}, r.setStatus(ctx, cr, cmmeta.ConditionFalse, cmapi.CertificateRequestReasonFailed, "certificate was not issued within "+issueRetryWindow.String()+", retrying would issue a duplicate certificate")
+		}
+
 		var pcaTemplateName string
 		if iss.GetSpec().PCATemplate != nil {
 			pcaTemplateName = iss.GetSpec().PCATemplate.DefaultTemplateName
 		}
-		err := provisioner.Sign(ctx, cr, pcaTemplateName, log)
+		pem, ca, err := provisioner.Sign(ctx, cr, pcaTemplateName, issuedAt, log)
 		if err != nil {
+			var inProgress *acmpcatypes.RequestInProgressException
+			if errors.As(err, &inProgress) {
+				log.Info("certificate is still issuing")
+				return ctrl.Result{Requeue: true}, r.setStatus(ctx, cr, cmmeta.ConditionFalse, cmapi.CertificateRequestReasonPending, "waiting for certificate to be issued")
+			}
 			log.Error(err, "failed to request certificate from PCA")
 			return ctrl.Result{}, r.setStatus(ctx, cr, cmmeta.ConditionFalse, cmapi.CertificateRequestReasonFailed, "failed to request certificate from PCA: "+err.Error())
 		}
@@ -194,7 +232,14 @@ func (r *CertificateRequestReconciler) Reconcile(ctx context.Context, req ctrl.R
 			}
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{Requeue: true}, nil
+
+		if pem == nil {
+			return ctrl.Result{Requeue: true}, nil
+		}
+
+		cr.Status.Certificate = pem
+		cr.Status.CA = ca
+		return ctrl.Result{}, r.setStatus(ctx, cr, cmmeta.ConditionTrue, cmapi.CertificateRequestReasonIssued, "certificate issued")
 	}
 
 	pem, ca, err := provisioner.Get(ctx, cr, certArn, log)
