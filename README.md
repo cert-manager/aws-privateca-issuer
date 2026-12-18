@@ -114,6 +114,17 @@ Without a default template, the controller picks one from the `Certificate`:
 | ClientAuth, ServerAuth   | `EndEntityCertificate/V1` |
 | Everything else          | `BlankEndEntityCertificate_APICSRPassthrough/V1` |
 
+### ML-DSA keys
+
+cert-manager v1.22 and later can request certificates for ML-DSA (FIPS 204) keys, with `privateKey.algorithm: MLDSA` and the `MLDSAPrivateKeys` feature gate.
+See [mldsa-65.yaml](config/examples/certificates/mldsa-65.yaml).
+
+The ClientAuth, ServerAuth and ClientAuth, ServerAuth templates in the table above add the key encipherment key usage, which [RFC 9881](https://www.rfc-editor.org/rfc/rfc9881) forbids for ML-DSA keys.
+For a CSR with an ML-DSA key, the controller uses `BlankEndEntityCertificate_APICSRPassthrough/V1` instead, and passes the digital signature key usage and that template's extended key usages through the API.
+The other templates, and a default template set on the Issuer, are used as they are.
+
+The certificate is signed with the CA's signing algorithm, so an ML-DSA CA (`ML_DSA_44`, `ML_DSA_65` or `ML_DSA_87`) can issue certificates for ML-DSA, RSA or ECDSA keys.
+
 ## Troubleshooting
 
 If an Issuer is not ready, check its `Ready` condition with `kubectl describe`, and the controller's logs, where `sts:GetCallerIdentity` shows the AWS identity it uses for the Issuer.

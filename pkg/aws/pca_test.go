@@ -16,6 +16,10 @@ package aws
 
 import (
 	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -194,13 +198,19 @@ func (m *errorACMPCAClient) GetCertificate(_ context.Context, input *acmpca.GetC
 type workingACMPCAClient struct {
 	acmPCAClient
 	issueCertInput *acmpca.IssueCertificateInput
+	// signingAlgorithm is the CA's signing algorithm, SHA256WITHECDSA if unset
+	signingAlgorithm acmpcatypes.SigningAlgorithm
 }
 
 func (m *workingACMPCAClient) DescribeCertificateAuthority(_ context.Context, input *acmpca.DescribeCertificateAuthorityInput, _ ...func(*acmpca.Options)) (*acmpca.DescribeCertificateAuthorityOutput, error) {
+	signingAlgorithm := m.signingAlgorithm
+	if signingAlgorithm == "" {
+		signingAlgorithm = acmpcatypes.SigningAlgorithmSha256withecdsa
+	}
 	return &acmpca.DescribeCertificateAuthorityOutput{
 		CertificateAuthority: &acmpcatypes.CertificateAuthority{
 			CertificateAuthorityConfiguration: &acmpcatypes.CertificateAuthorityConfiguration{
-				SigningAlgorithm: acmpcatypes.SigningAlgorithmSha256withecdsa,
+				SigningAlgorithm: signingAlgorithm,
 			},
 		},
 	}, nil
@@ -328,6 +338,220 @@ func TestPCATemplateArn(t *testing.T) {
 			response := buildTemplateArn(fakeArn, certificateSpec, templateName)
 			assert.True(t, strings.HasSuffix(response, tc.expectedTemplateArn), "fake arn returns expected template")
 			assert.True(t, strings.HasPrefix(response, "arn:fake:"), "fake arn returns expected ARN prefix")
+		})
+	}
+}
+
+func createCSR(t *testing.T, key crypto.Signer) []byte {
+	t.Helper()
+	csrBytes, err := x509.CreateCertificateRequest(rand.Reader, &template, key)
+	require.NoError(t, err)
+	return csrBytes
+}
+
+func generateMLDSAKey(t *testing.T, params mldsa.Parameters) crypto.Signer {
+	t.Helper()
+	key, err := mldsa.GenerateKey(params)
+	require.NoError(t, err)
+	return key
+}
+
+func TestIsMLDSACSR(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	tests := map[string]struct {
+		csr      []byte
+		expected bool
+	}{
+		"ML-DSA-44": {csr: createCSR(t, generateMLDSAKey(t, mldsa.MLDSA44())), expected: true},
+		"ML-DSA-65": {csr: createCSR(t, generateMLDSAKey(t, mldsa.MLDSA65())), expected: true},
+		"ML-DSA-87": {csr: createCSR(t, generateMLDSAKey(t, mldsa.MLDSA87())), expected: true},
+		"RSA":       {csr: createCSR(t, rsaKey), expected: false},
+		"ECDSA":     {csr: createCSR(t, ecKey), expected: false},
+		"invalid":   {csr: []byte("not a csr"), expected: false},
+		"empty":     {csr: nil, expected: false},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, isMLDSACSR(tc.csr))
+		})
+	}
+}
+
+func TestBuildMLDSATemplateArn(t *testing.T) {
+	serverAuth := acmpcatypes.ExtendedKeyUsage{ExtendedKeyUsageType: acmpcatypes.ExtendedKeyUsageTypeServerAuth}
+	clientAuth := acmpcatypes.ExtendedKeyUsage{ExtendedKeyUsageType: acmpcatypes.ExtendedKeyUsageTypeClientAuth}
+	passthrough := func(ekus ...acmpcatypes.ExtendedKeyUsage) *acmpcatypes.ApiPassthrough {
+		return &acmpcatypes.ApiPassthrough{
+			Extensions: &acmpcatypes.Extensions{
+				KeyUsage:         &acmpcatypes.KeyUsage{DigitalSignature: true},
+				ExtendedKeyUsage: ekus,
+			},
+		}
+	}
+
+	tests := map[string]struct {
+		usages              []cmapi.KeyUsage
+		isCA                bool
+		templateName        string
+		expectedTemplate    string
+		expectedPassthrough *acmpcatypes.ApiPassthrough
+	}{
+		"server": {
+			usages:              []cmapi.KeyUsage{cmapi.UsageServerAuth},
+			expectedTemplate:    "BlankEndEntityCertificate_APICSRPassthrough/V1",
+			expectedPassthrough: passthrough(serverAuth),
+		},
+		"client": {
+			usages:              []cmapi.KeyUsage{cmapi.UsageClientAuth},
+			expectedTemplate:    "BlankEndEntityCertificate_APICSRPassthrough/V1",
+			expectedPassthrough: passthrough(clientAuth),
+		},
+		"server client": {
+			usages:              []cmapi.KeyUsage{cmapi.UsageServerAuth, cmapi.UsageClientAuth},
+			expectedTemplate:    "BlankEndEntityCertificate_APICSRPassthrough/V1",
+			expectedPassthrough: passthrough(serverAuth, clientAuth),
+		},
+		"client server": {
+			usages:              []cmapi.KeyUsage{cmapi.UsageClientAuth, cmapi.UsageServerAuth},
+			expectedTemplate:    "BlankEndEntityCertificate_APICSRPassthrough/V1",
+			expectedPassthrough: passthrough(serverAuth, clientAuth),
+		},
+		"code signing": {
+			usages:           []cmapi.KeyUsage{cmapi.UsageCodeSigning},
+			expectedTemplate: "CodeSigningCertificate/V1",
+		},
+		"ocsp signing": {
+			usages:           []cmapi.KeyUsage{cmapi.UsageOCSPSigning},
+			expectedTemplate: "OCSPSigningCertificate/V1",
+		},
+		"digital signature": {
+			usages:           []cmapi.KeyUsage{cmapi.UsageDigitalSignature},
+			expectedTemplate: "BlankEndEntityCertificate_APICSRPassthrough/V1",
+		},
+		"no usages": {
+			expectedTemplate: "BlankEndEntityCertificate_APICSRPassthrough/V1",
+		},
+		"isCA": {
+			isCA:             true,
+			expectedTemplate: "SubordinateCACertificate_PathLen0/V1",
+		},
+		"issuer template is kept": {
+			usages:           []cmapi.KeyUsage{cmapi.UsageServerAuth},
+			templateName:     "EndEntityServerAuthCertificate/V1",
+			expectedTemplate: "EndEntityServerAuthCertificate/V1",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			for partition, caArn := range map[string]string{
+				"aws":        "arn:aws:acm-pca:us-east-1:account:certificate-authority/12345678-1234-1234-1234-123456789012",
+				"aws-us-gov": "arn:aws-us-gov:acm-pca:us-gov-west-1:account:certificate-authority/12345678-1234-1234-1234-123456789012",
+			} {
+				spec := cmapi.CertificateRequestSpec{Usages: tc.usages, IsCA: tc.isCA}
+				templateArn, apiPassthrough := buildMLDSATemplateArn(caArn, spec, tc.templateName)
+				assert.Equal(t, "arn:"+partition+":acm-pca:::template/"+tc.expectedTemplate, templateArn, partition)
+				assert.Equal(t, tc.expectedPassthrough, apiPassthrough, partition)
+			}
+		})
+	}
+}
+
+func TestPCASignMLDSA(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	tests := map[string]struct {
+		key                crypto.Signer
+		caSigningAlgorithm acmpcatypes.SigningAlgorithm
+		usages             []cmapi.KeyUsage
+		templateName       string
+		expectedTemplate   string
+		expectPassthrough  bool
+		expectedEKUs       []acmpcatypes.ExtendedKeyUsageType
+	}{
+		"ML-DSA-65 CSR, ML-DSA-65 CA, server auth": {
+			key:                generateMLDSAKey(t, mldsa.MLDSA65()),
+			caSigningAlgorithm: acmpcatypes.SigningAlgorithmMlDsa65,
+			usages:             []cmapi.KeyUsage{cmapi.UsageServerAuth},
+			expectedTemplate:   "BlankEndEntityCertificate_APICSRPassthrough/V1",
+			expectPassthrough:  true,
+			expectedEKUs:       []acmpcatypes.ExtendedKeyUsageType{acmpcatypes.ExtendedKeyUsageTypeServerAuth},
+		},
+		"ML-DSA-44 CSR, ML-DSA-44 CA, server and client auth": {
+			key:                generateMLDSAKey(t, mldsa.MLDSA44()),
+			caSigningAlgorithm: acmpcatypes.SigningAlgorithmMlDsa44,
+			usages:             []cmapi.KeyUsage{cmapi.UsageServerAuth, cmapi.UsageClientAuth},
+			expectedTemplate:   "BlankEndEntityCertificate_APICSRPassthrough/V1",
+			expectPassthrough:  true,
+			expectedEKUs: []acmpcatypes.ExtendedKeyUsageType{
+				acmpcatypes.ExtendedKeyUsageTypeServerAuth,
+				acmpcatypes.ExtendedKeyUsageTypeClientAuth,
+			},
+		},
+		"ML-DSA-87 CSR, ECDSA CA, client auth": {
+			key:                generateMLDSAKey(t, mldsa.MLDSA87()),
+			caSigningAlgorithm: acmpcatypes.SigningAlgorithmSha384withecdsa,
+			usages:             []cmapi.KeyUsage{cmapi.UsageClientAuth},
+			expectedTemplate:   "BlankEndEntityCertificate_APICSRPassthrough/V1",
+			expectPassthrough:  true,
+			expectedEKUs:       []acmpcatypes.ExtendedKeyUsageType{acmpcatypes.ExtendedKeyUsageTypeClientAuth},
+		},
+		"ML-DSA-65 CSR, issuer template": {
+			key:                generateMLDSAKey(t, mldsa.MLDSA65()),
+			caSigningAlgorithm: acmpcatypes.SigningAlgorithmMlDsa65,
+			usages:             []cmapi.KeyUsage{cmapi.UsageServerAuth},
+			templateName:       "EndEntityServerAuthCertificate_APIPassthrough/V1",
+			expectedTemplate:   "EndEntityServerAuthCertificate_APIPassthrough/V1",
+		},
+		"RSA CSR, ML-DSA-87 CA, server auth": {
+			key:                rsaKey,
+			caSigningAlgorithm: acmpcatypes.SigningAlgorithmMlDsa87,
+			usages:             []cmapi.KeyUsage{cmapi.UsageServerAuth},
+			expectedTemplate:   "EndEntityServerAuthCertificate/V1",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			client := &workingACMPCAClient{signingAlgorithm: tc.caSigningAlgorithm}
+			provisioner := PCAProvisioner{arn: caArn, pcaClient: client}
+
+			cr := &cmapi.CertificateRequest{
+				Spec: cmapi.CertificateRequestSpec{
+					Request: pem.EncodeToMemory(&pem.Block{
+						Bytes: createCSR(t, tc.key),
+						Type:  "CERTIFICATE REQUEST",
+					}),
+					Usages: tc.usages,
+				},
+			}
+
+			require.NoError(t, provisioner.Sign(context.TODO(), cr, tc.templateName, logr.Discard()))
+			got := client.issueCertInput
+			require.NotNil(t, got)
+
+			assert.Equal(t, tc.caSigningAlgorithm, got.SigningAlgorithm)
+			assert.Equal(t, "arn:aws:acm-pca:::template/"+tc.expectedTemplate, *got.TemplateArn)
+			assert.Equal(t, cr.Spec.Request, got.Csr)
+
+			if !tc.expectPassthrough {
+				assert.Nil(t, got.ApiPassthrough)
+				return
+			}
+			require.NotNil(t, got.ApiPassthrough)
+			require.NotNil(t, got.ApiPassthrough.Extensions)
+			assert.Equal(t, &acmpcatypes.KeyUsage{DigitalSignature: true}, got.ApiPassthrough.Extensions.KeyUsage)
+			var ekus []acmpcatypes.ExtendedKeyUsageType
+			for _, eku := range got.ApiPassthrough.Extensions.ExtendedKeyUsage {
+				ekus = append(ekus, eku.ExtendedKeyUsageType)
+			}
+			assert.Equal(t, tc.expectedEKUs, ekus)
 		})
 	}
 }
