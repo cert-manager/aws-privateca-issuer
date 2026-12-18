@@ -21,9 +21,11 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -290,11 +292,16 @@ func (p *PCAProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest,
 	}
 
 	pcaTemplateArn := buildTemplateArn(p.arn, cr.Spec, pcaTemplateName)
+	var apiPassthrough *acmpcatypes.ApiPassthrough
+	if isMLDSACSR(block.Bytes) {
+		pcaTemplateArn, apiPassthrough = buildMLDSATemplateArn(p.arn, cr.Spec, pcaTemplateName)
+	}
 
 	issueParams := acmpca.IssueCertificateInput{
 		CertificateAuthorityArn: aws.String(p.arn),
 		SigningAlgorithm:        *p.signingAlgorithm,
 		TemplateArn:             aws.String(pcaTemplateArn),
+		ApiPassthrough:          apiPassthrough,
 		Csr:                     cr.Spec.Request,
 		Validity: &acmpcatypes.Validity{
 			Type:  acmpcatypes.ValidityPeriodTypeAbsolute,
@@ -380,9 +387,59 @@ func notBeforeValidity(issuedAt time.Time, offset *metav1.Duration) *acmpcatypes
 	}
 }
 
-func buildTemplateArn(caArn string, spec cmapi.CertificateRequestSpec, templateName string) string {
+const blankEndEntityTemplate = "BlankEndEntityCertificate_APICSRPassthrough/V1"
+
+func templateArnPrefix(caArn string) string {
 	parsedArn, _ := arn.Parse(caArn)
-	prefix := "arn:" + parsedArn.Partition + ":acm-pca:::template/"
+	return "arn:" + parsedArn.Partition + ":acm-pca:::template/"
+}
+
+// isMLDSACSR reports whether the DER-encoded CSR carries an ML-DSA (FIPS 204) public key.
+// A CSR that doesn't parse is treated as non-ML-DSA, leaving PCA to validate it.
+func isMLDSACSR(der []byte) bool {
+	csr, err := x509.ParseCertificateRequest(der)
+	return err == nil && csr.PublicKeyAlgorithm == x509.MLDSA
+}
+
+// mldsaReplacedTemplates maps the PCA templates that add the key encipherment key usage,
+// which RFC 9881 forbids for ML-DSA keys, to the extended key usages those templates set.
+var mldsaReplacedTemplates = map[string][]acmpcatypes.ExtendedKeyUsageType{
+	"EndEntityCertificate/V1":           {acmpcatypes.ExtendedKeyUsageTypeServerAuth, acmpcatypes.ExtendedKeyUsageTypeClientAuth},
+	"EndEntityServerAuthCertificate/V1": {acmpcatypes.ExtendedKeyUsageTypeServerAuth},
+	"EndEntityClientAuthCertificate/V1": {acmpcatypes.ExtendedKeyUsageTypeClientAuth},
+}
+
+// buildMLDSATemplateArn picks the template for a CSR with an ML-DSA key. A template set on the
+// issuer is used as is. A default template that would add key encipherment is replaced by the
+// blank end-entity template, with the digital signature key usage and the replaced template's
+// extended key usages passed through the API.
+func buildMLDSATemplateArn(caArn string, spec cmapi.CertificateRequestSpec, templateName string) (string, *acmpcatypes.ApiPassthrough) {
+	templateArn := buildTemplateArn(caArn, spec, templateName)
+	if templateName != "" {
+		return templateArn, nil
+	}
+
+	prefix := templateArnPrefix(caArn)
+	ekuTypes, ok := mldsaReplacedTemplates[strings.TrimPrefix(templateArn, prefix)]
+	if !ok {
+		return templateArn, nil
+	}
+
+	ekus := make([]acmpcatypes.ExtendedKeyUsage, 0, len(ekuTypes))
+	for _, ekuType := range ekuTypes {
+		ekus = append(ekus, acmpcatypes.ExtendedKeyUsage{ExtendedKeyUsageType: ekuType})
+	}
+
+	return prefix + blankEndEntityTemplate, &acmpcatypes.ApiPassthrough{
+		Extensions: &acmpcatypes.Extensions{
+			KeyUsage:         &acmpcatypes.KeyUsage{DigitalSignature: true},
+			ExtendedKeyUsage: ekus,
+		},
+	}
+}
+
+func buildTemplateArn(caArn string, spec cmapi.CertificateRequestSpec, templateName string) string {
+	prefix := templateArnPrefix(caArn)
 
 	if templateName != "" {
 		return prefix + templateName
@@ -411,7 +468,7 @@ func buildTemplateArn(caArn string, spec cmapi.CertificateRequestSpec, templateN
 		}
 	}
 
-	return prefix + "BlankEndEntityCertificate_APICSRPassthrough/V1"
+	return prefix + blankEndEntityTemplate
 }
 
 func splitRootCACertificate(caCertChainPem []byte) ([]byte, []byte, error) {

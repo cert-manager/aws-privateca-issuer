@@ -49,6 +49,8 @@ func TestIssuerReconcile(t *testing.T) {
 	t.Cleanup(func() { awsDefaultRegion = origAWSDefaultRegion })
 
 	sts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// STS sends the request ID in both the header and the body; newer SDKs read it from the header
+		w.Header().Set("X-Amzn-Requestid", "req-1")
 		w.WriteHeader(http.StatusForbidden)
 		fmt.Fprint(w, `<ErrorResponse><Error><Type>Sender</Type><Code>AccessDenied</Code>`+
 			`<Message>Not authorized</Message></Error><RequestId>req-1</RequestId></ErrorResponse>`)

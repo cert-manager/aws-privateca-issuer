@@ -1,0 +1,23 @@
+# Requires cert-manager v1.22 or later with the MLDSAPrivateKeys feature gate enabled.
+kind: Certificate
+apiVersion: cert-manager.io/v1
+metadata:
+  name: mldsa-cert-65
+  namespace: default
+spec:
+  commonName: mldsa-65.example.com
+  dnsNames:
+    - mldsa-65.example.com
+  duration: 2160h0m0s
+  issuerRef:
+    group: awspca.cert-manager.io
+    kind: AWSPCAClusterIssuer
+    name: example
+  renewBefore: 360h0m0s
+  secretName: mldsa-cert-65
+  usages:
+    - server auth
+    - client auth
+  privateKey:
+    algorithm: "MLDSA"
+    size: 65
