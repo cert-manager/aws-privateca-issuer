@@ -85,7 +85,7 @@ helm-test: manager kind-cluster deploy-cert-manager
 	KIND=${KIND} K8S_CLUSTER_NAME=${K8S_CLUSTER_NAME} hack/helm-test-local.sh
 
 helm-test-published: manager kind-cluster deploy-cert-manager
-	HELM_REPO=${CHART_REPOSITORY} HELM_CHART_VERSION=${CHART_VERSION} e2e/helm_test.sh
+	HELM_REPO=${CHART_REPOSITORY} HELM_CHART_FILE=${CHART_FILE} e2e/helm_test.sh
 
 blog-test:
 	$$SHELL e2e/blog_test.sh
@@ -232,6 +232,7 @@ SERVICE_ACCOUNT := ${NAMESPACE}-${ARCH}-sa
 TEST_KUBECONFIG_LOCATION := /tmp/pca_kubeconfig
 CHART_REPOSITORY ?=
 CHART_VERSION ?=
+CHART_FILE ?=
 ISSUER_VALUES ?=
 ISSUER_AMBIENT_CREDENTIALS ?= true
 INSTALL_ISSUER := $(if $(CHART_VERSION),install-chart,install-local)
@@ -325,7 +326,7 @@ install-local: docker-build docker-push-local
 .PHONY: install-chart
 install-chart:
 	sleep 15
-	helm install issuer aws-privateca-issuer --repo ${CHART_REPOSITORY} --version ${CHART_VERSION} -n ${NAMESPACE} \
+	helm install issuer ${CHART_FILE} -n ${NAMESPACE} \
 	--set serviceAccount.create=false --set serviceAccount.name=${SERVICE_ACCOUNT} --set enableIssuerAmbientCredentials=$(ISSUER_AMBIENT_CREDENTIALS) $(TOKEN_REQUEST_VALUES) $(if $(ISSUER_VALUES),-f $(ISSUER_VALUES))
 
 .PHONY: install-issuer

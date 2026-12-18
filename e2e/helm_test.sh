@@ -41,7 +41,7 @@ set_variables() {
   EXPECTED_IMAGE="${EXPECTED_IMAGE:-}"
   HELM_REPO_NAME="awspca"
   K8S_NAMESPACE="default"
-  HELM_CHART_NAME="$HELM_REPO_NAME/aws-privateca-issuer"
+  HELM_CHART_NAME="${HELM_CHART_FILE:-$HELM_REPO_NAME/aws-privateca-issuer}"
   HELM_INSTALL_ARGS=(--generate-name)
   if [[ -n "$HELM_CHART_VERSION" ]]; then
     HELM_INSTALL_ARGS+=(--version "$HELM_CHART_VERSION")
