@@ -213,3 +213,4 @@ EC2 instance roles, which every pod on the node can use, are not recommended.
 Using AWS access keys from a Kubernetes `Secret` (`secretRef`) is deprecated: the keys are long-lived, and to support them, the chart gives the controller read access to `Secrets` in every namespace.
 `Secret` credentials are enabled by default for backwards compatibility.
 Set the chart's `enableLegacySecretCredentials: false` to turn them off.
+When the keys are temporary credentials, the `Secret` can also contain `AWS_SESSION_TOKEN`.
