@@ -14,12 +14,10 @@ set_variables() {
     export AWS_REGION=${AWS_REGION:="us-east-1"}
     INTERFACE=$(curl_with_token --silent http://169.254.169.254/latest/meta-data/network/interfaces/macs/)
     export SUBNET=$(curl_with_token --silent http://169.254.169.254/latest/meta-data/network/interfaces/macs/${INTERFACE}/subnet-id)
-    export SECURITY_GROUP_ID=$(curl_with_token --silent http://169.254.169.254/latest/meta-data/network/interfaces/macs/${INTERFACE}/security-group-ids)
     export VPC_ID=$(curl_with_token --silent http://169.254.169.254/latest/meta-data/network/interfaces/macs/${INTERFACE}/vpc-id)
     export PORT=6443
     export AWS_PARTITION=$(aws sts get-caller-identity --query 'Arn' --output text | cut -d':' -f2)
     tag_subnet
-    add_inbound_rule
     create_ca
 }
 
@@ -27,12 +25,11 @@ tag_subnet() {
     aws ec2 create-tags --resources $SUBNET --tags Key=kubernetes.io/cluster/$CLUSTER_NAME,Value=shared Key=kubernetes.io/role/elb,Value=1
 }
 
-add_inbound_rule() {
-    aws ec2 authorize-security-group-ingress --group-id $SECURITY_GROUP_ID --protocol tcp --port $PORT --cidr "0.0.0.0/0" >/dev/null 2>&1
-}
-
 create_target_group() {
-    TARGET_GROUP_ARN=$(aws elbv2 create-target-group --name blog-test --target-type instance --protocol TCP --port $PORT --vpc-id $VPC_ID | jq -r ".TargetGroups[0].TargetGroupArn")
+    # the runner role may modify and delete only target groups that carry the elbv2.k8s.aws/cluster tag
+    TARGET_GROUP_ARN=$(aws elbv2 create-target-group --name blog-test-$(date +%s) --target-type instance --protocol TCP --port $PORT --vpc-id $VPC_ID --tags Key=elbv2.k8s.aws/cluster,Value=$CLUSTER_NAME | jq -r ".TargetGroups[0].TargetGroupArn")
+
+    aws elbv2 modify-target-group-attributes --target-group-arn $TARGET_GROUP_ARN --attributes Key=preserve_client_ip.enabled,Value=false >/dev/null
 
     aws elbv2 register-targets --target-group-arn $TARGET_GROUP_ARN --targets Id=$(curl_with_token --silent http://169.254.169.254/latest/meta-data/instance-id),Port=$PORT
 
@@ -80,6 +77,8 @@ clean_up() {
     echo "Cleaning up test resources"
 
     kubectl delete -f $E2E_DIR/blog-test/test-nlb-tls-app.yaml >/dev/null 2>&1
+
+    [ -n "$TARGET_GROUP_ARN" ] && aws elbv2 delete-target-group --target-group-arn $TARGET_GROUP_ARN >/dev/null
 
     kubectl delete -f $E2E_DIR/blog-test/nlb-lab-tls.yaml >/dev/null 2>&1
 
