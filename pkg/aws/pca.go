@@ -21,9 +21,13 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/asn1"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -259,6 +263,36 @@ func GetProvisioner(ctx context.Context, client client.Client, iss api.GenericIs
 	return provisioner, nil
 }
 
+// oidNameConstraints is the X.509 Name Constraints extension, RFC 5280 section 4.2.1.10.
+var oidNameConstraints = asn1.ObjectIdentifier{2, 5, 29, 30}
+
+// nameConstraintsApiPassthrough looks for a Name Constraints extension in the CSR's
+// requested extensions and, if present, returns the ApiPassthrough block that re-presents
+// it to PCA. PCA has no dedicated Name Constraints field: unlike SANs or extended key
+// usage, it only accepts this extension through the generic CustomExtensions mechanism,
+// which requires choosing an _APIPassthrough (or _APICSRPassthrough) template variant --
+// see buildTemplateArn and https://docs.aws.amazon.com/privateca/latest/userguide/template-varieties.html.
+// Returns nil if the CSR has no Name Constraints extension to carry forward.
+func nameConstraintsApiPassthrough(csr *x509.CertificateRequest) *acmpcatypes.ApiPassthrough {
+	for _, ext := range csr.Extensions {
+		if !ext.Id.Equal(oidNameConstraints) {
+			continue
+		}
+		return &acmpcatypes.ApiPassthrough{
+			Extensions: &acmpcatypes.Extensions{
+				CustomExtensions: []acmpcatypes.CustomExtension{
+					{
+						ObjectIdentifier: aws.String(oidNameConstraints.String()),
+						Value:            aws.String(base64.StdEncoding.EncodeToString(ext.Value)),
+						Critical:         aws.Bool(ext.Critical),
+					},
+				},
+			},
+		}
+	}
+	return nil
+}
+
 // idempotencyToken is limited to 64 ASCII characters, so make a fixed length hash.
 // @see: https://docs.aws.amazon.com/AWSEC2/latest/APIReference/Run_Instance_Idempotency.html
 func idempotencyToken(cr *cmapi.CertificateRequest) string {
@@ -274,6 +308,12 @@ func (p *PCAProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest,
 		return fmt.Errorf("failed to decode CSR")
 	}
 
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("failed to parse CSR: %w", err)
+	}
+	apiPassthrough := nameConstraintsApiPassthrough(csr)
+
 	issuedAt := p.now()
 
 	validityExpiration := issuedAt.Unix() + DEFAULT_DURATION
@@ -284,18 +324,18 @@ func (p *PCAProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest,
 	// Consider it a "retry" if we try to re-create a cert with the same name in the same namespace
 	token := idempotencyToken(cr)
 
-	err := getSigningAlgorithm(ctx, p)
-	if err != nil {
+	if err = getSigningAlgorithm(ctx, p); err != nil {
 		return err
 	}
 
-	pcaTemplateArn := buildTemplateArn(p.arn, cr.Spec, pcaTemplateName)
+	pcaTemplateArn := buildTemplateArn(p.arn, cr.Spec, pcaTemplateName, apiPassthrough != nil)
 
 	issueParams := acmpca.IssueCertificateInput{
 		CertificateAuthorityArn: aws.String(p.arn),
 		SigningAlgorithm:        *p.signingAlgorithm,
 		TemplateArn:             aws.String(pcaTemplateArn),
 		Csr:                     cr.Spec.Request,
+		ApiPassthrough:          apiPassthrough,
 		Validity: &acmpcatypes.Validity{
 			Type:  acmpcatypes.ValidityPeriodTypeAbsolute,
 			Value: &validityExpiration,
@@ -380,7 +420,14 @@ func notBeforeValidity(issuedAt time.Time, offset *metav1.Duration) *acmpcatypes
 	}
 }
 
-func buildTemplateArn(caArn string, spec cmapi.CertificateRequestSpec, templateName string) string {
+// buildTemplateArn picks a PCA template. An explicit templateName (configured on the
+// Issuer) is always honored as-is: we don't second-guess an operator's own template
+// choice. Otherwise, a template is auto-selected from the CertificateRequest's usages,
+// and if needsApiPassthrough is set, upgraded to its _APIPassthrough variant -- PCA's
+// base templates ("CodeSigningCertificate/V1" etc.) reject the ApiPassthrough parameter
+// outright, only the _APIPassthrough / _APICSRPassthrough variant of each template
+// accepts it. See https://docs.aws.amazon.com/privateca/latest/userguide/template-varieties.html
+func buildTemplateArn(caArn string, spec cmapi.CertificateRequestSpec, templateName string, needsApiPassthrough bool) string {
 	parsedArn, _ := arn.Parse(caArn)
 	prefix := "arn:" + parsedArn.Partition + ":acm-pca:::template/"
 
@@ -388,30 +435,40 @@ func buildTemplateArn(caArn string, spec cmapi.CertificateRequestSpec, templateN
 		return prefix + templateName
 	}
 
+	selected := autoSelectTemplateName(spec)
+	if needsApiPassthrough && !strings.Contains(selected, "Passthrough") {
+		selected = strings.Replace(selected, "/V1", "_APIPassthrough/V1", 1)
+	}
+	return prefix + selected
+}
+
+func autoSelectTemplateName(spec cmapi.CertificateRequestSpec) string {
 	if spec.IsCA {
-		return prefix + "SubordinateCACertificate_PathLen0/V1"
+		return "SubordinateCACertificate_PathLen0/V1"
 	}
 
 	if len(spec.Usages) == 1 {
 		switch spec.Usages[0] {
 		case cmapi.UsageCodeSigning:
-			return prefix + "CodeSigningCertificate/V1"
+			return "CodeSigningCertificate/V1"
 		case cmapi.UsageClientAuth:
-			return prefix + "EndEntityClientAuthCertificate/V1"
+			return "EndEntityClientAuthCertificate/V1"
 		case cmapi.UsageServerAuth:
-			return prefix + "EndEntityServerAuthCertificate/V1"
+			return "EndEntityServerAuthCertificate/V1"
 		case cmapi.UsageOCSPSigning:
-			return prefix + "OCSPSigningCertificate/V1"
+			return "OCSPSigningCertificate/V1"
 		}
 	} else if len(spec.Usages) == 2 {
 		clientServer := (spec.Usages[0] == cmapi.UsageClientAuth && spec.Usages[1] == cmapi.UsageServerAuth)
 		serverClient := (spec.Usages[0] == cmapi.UsageServerAuth && spec.Usages[1] == cmapi.UsageClientAuth)
 		if clientServer || serverClient {
-			return prefix + "EndEntityCertificate/V1"
+			return "EndEntityCertificate/V1"
 		}
 	}
 
-	return prefix + "BlankEndEntityCertificate_APICSRPassthrough/V1"
+	// Already an _APICSRPassthrough variant, so needsApiPassthrough never needs to
+	// touch this fallback.
+	return "BlankEndEntityCertificate_APICSRPassthrough/V1"
 }
 
 func splitRootCACertificate(caCertChainPem []byte) ([]byte, []byte, error) {
